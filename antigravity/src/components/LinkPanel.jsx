@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { findUnlinkedMentions } from '../utils/linkUtils';
 
+const MENTIONS_PER_BATCH = 100;
+
 const LinkPanel = ({
     activeFile,
     allFiles,
@@ -10,8 +12,12 @@ const LinkPanel = ({
     onInsertLink
 }) => {
     const [activeTab, setActiveTab] = useState('mentions'); // 'mentions' or 'backlinks'
-    const [mentions, setMentions] = useState([]);
-    const [isScanning, setIsScanning] = useState(false);
+    const [scan, setScan] = useState(null);
+    const [visibleCount, setVisibleCount] = useState(MENTIONS_PER_BATCH);
+    const hasInput = Boolean(activeFile && currentText && allFiles?.length);
+    const scanIsCurrent = scan && scan.text === currentText && scan.file === activeFile && scan.files === allFiles;
+    const mentions = scanIsCurrent ? scan.mentions : [];
+    const isScanning = hasInput && !scanIsCurrent;
 
     // Get backlinks for current file
     const backlinks = useMemo(() => {
@@ -54,22 +60,15 @@ const LinkPanel = ({
         return incoming;
     }, [activeFile, linkGraph, allFiles]);
 
-    // Scan for mentions when text changes (debounced)
     useEffect(() => {
-        if (!currentText || !allFiles || allFiles.length === 0) return;
-
+        if (!hasInput) return;
         const timer = setTimeout(() => {
-            setIsScanning(true);
-            // Run in next tick to avoid blocking UI
-            setTimeout(() => {
-                const found = findUnlinkedMentions(currentText, allFiles);
-                setMentions(found);
-                setIsScanning(false);
-            }, 0);
-        }, 1000); // Debounce 1s
-
+            setScan({ text: currentText, file: activeFile, files: allFiles,
+                mentions: findUnlinkedMentions(currentText, allFiles) });
+            setVisibleCount(MENTIONS_PER_BATCH);
+        }, 1000);
         return () => clearTimeout(timer);
-    }, [currentText, allFiles]);
+    }, [hasInput, activeFile, currentText, allFiles]);
 
     if (!activeFile) {
         return <div className="link-panel-empty">ファイルを開くとリンク情報が表示されます</div>;
@@ -100,13 +99,13 @@ const LinkPanel = ({
                         ) : mentions.length === 0 ? (
                             <div className="empty-state">未リンクの言及はありません</div>
                         ) : (
-                            mentions.map((mention, i) => (
-                                <div key={i} className="mention-item">
+                            mentions.slice(0, visibleCount).map(mention => (
+                                <div key={mention.index} className="mention-item">
                                     <div className="mention-header">
                                         <span className="mention-term">{mention.term}</span>
                                         <button
                                             className="link-btn"
-                                            onClick={() => onInsertLink(mention.term, mention.index)}
+                                            onClick={() => onInsertLink(mention.term, mention.index, scan.text)}
                                         >
                                             リンクする
                                         </button>
@@ -114,6 +113,11 @@ const LinkPanel = ({
                                     <div className="mention-context">{mention.context}</div>
                                 </div>
                             ))
+                        )}
+                        {mentions.length > visibleCount && (
+                            <button className="link-btn" onClick={() => setVisibleCount(count => count + MENTIONS_PER_BATCH)}>
+                                さらに表示（残り{(mentions.length - visibleCount).toLocaleString()}件）
+                            </button>
                         )}
                     </div>
                 )}

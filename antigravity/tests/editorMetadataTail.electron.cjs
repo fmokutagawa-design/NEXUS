@@ -29,6 +29,7 @@ async function until(check, description, timeout = 12000) {
   const expected = originalBody + '甲乙丙丁赤\n\n' + footer;
   await fs.writeFile(target, originalBody + footer);
   await fs.writeFile(other, expected);
+  await fs.writeFile(path.join(project, '試験用本文.txt'), 'リンク先の資料');
   await fs.writeFile(path.join(scratch, 'user_settings.json'),
     JSON.stringify({ projectPath: project, activeFile: target }));
   app.setPath('userData', scratch);
@@ -69,7 +70,9 @@ async function until(check, description, timeout = 12000) {
       backgroundThrottling: false,
     },
   });
-  const run = code => win.webContents.executeJavaScript(code);
+  const run = code => win.webContents.executeJavaScript(code).catch(error => {
+    throw new Error('Renderer step failed: ' + code, { cause: error });
+  });
   const tail = () => run("document.querySelector('.native-grid-editor')?.value.slice(-36)");
   const assertTail = async suffix => assert.equal((await tail()).slice(-suffix.length), suffix,
     'the end of the editor retains the latest input');
@@ -128,6 +131,33 @@ async function until(check, description, timeout = 12000) {
     await run("[...document.querySelectorAll('.manuscript-editor-scroll button')].find(button=>button.textContent==='文末').click()");
     await until(async () => (await tail())?.endsWith('甲乙丙丁赤\n\n'), 'the other file loads its own body');
     console.log('PASS metadata echo preserves trailing edits, deleted blank lines and active composition');
+
+    const navigate = async tab => {
+      await run("document.querySelector('.sidebar-nav-item[title=\"ナビゲート (タグ/リンク/検索)\"]')?.click()");
+      await until(() => run(`(() => {
+        const button = [...document.querySelectorAll('button')].find(item => item.textContent.trim() === ${JSON.stringify(tab)});
+        button?.click();
+        return Boolean(button);
+      })()`), tab);
+    };
+    await navigate('🏷️ タグ');
+    await selectLast(0);
+    await win.webContents.insertText('タグ直前の入力');
+    await run("[...document.querySelectorAll('.tag-btn')].find(button => button.textContent.trim().endsWith(' 伏線')).click()");
+    const updatedFooter = footer.replace('[試験]', '[試験, 伏線]');
+    const updated = originalBody + '甲乙丙丁赤\n\nタグ直前の入力\n\n' + updatedFooter;
+    await until(async () => (await fs.readFile(other, 'utf8')) === updated, 'tag update also saved unpublished input');
+    await assertTail('タグ直前の入力');
+
+    await navigate('🔗 リンク');
+    const numberShown = () => run("document.querySelectorAll('.mention-item').length");
+    await until(async () => (await numberShown()) === 100, 'first 100 link candidates');
+    await run("[...document.querySelectorAll('.link-btn')].find(button => button.textContent.includes('さらに表示')).click()");
+    assert.equal(await numberShown(), 200);
+    await run("document.querySelector('.mention-item .link-btn').click()");
+    await until(async () => (await fs.readFile(other, 'utf8')) === updated.replace('試験用本文', '[[試験用本文]]'),
+      'link insertion updates the selected text and preserves the single metadata footer');
+    console.log('PASS tag update keeps pending text and linking preserves metadata and all candidates');
   } finally {
     win.destroy();
     await fs.rm(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });

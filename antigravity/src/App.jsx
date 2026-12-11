@@ -96,6 +96,7 @@ import { resolveSubmissionProfile } from './utils/submissionProfile';
 import { readManifest } from './utils/manifest';
 import { selectJumpFile } from './utils/segmentFileSelection.mjs';
 import { manuscriptCandidateScore } from './utils/workRegistry.js';
+import { assessSaveEligibility } from './utils/saveSafety.mjs';
 import { assessReaderEdit, displayFileName, sameFileTarget } from './utils/readerEditSession.mjs';
 import { createRestoreReview } from './utils/restoreReview.mjs';
 import { executeReplacementTransaction } from './utils/replacementTransaction.mjs';
@@ -432,16 +433,17 @@ function App() {
     try { return parseNote(debouncedText); } catch { return { body: debouncedText, metadata: {} }; }
   }, [debouncedText]);
 
-  const editorValue = useMemo(() => {
-    if (showMetadata) return text;
+  const readEditorBody = useCallback((file, rawText) => {
     const publication = editorPublicationRef.current;
-    // The footer separator can introduce newlines. Acknowledge the exact body
-    // sent by this editor, using its current file text before the panel debounce.
-    if (publication && publication.file === activeFileHandle && publication.content === text) {
+    // 保存用の区切りが本文の末尾に改行を足す場合も、入力したままの本文を返す。
+    if (publication && publication.file === file && publication.content === rawText) {
       return publication.body;
     }
-    try { return parseNote(text).body; } catch { return text; }
-  }, [activeFileHandle, showMetadata, text]);
+    try { return parseNote(rawText).body; } catch { return rawText; }
+  }, []);
+
+  const editorValue = useMemo(() => showMetadata ? text : readEditorBody(activeFileHandle, text),
+    [activeFileHandle, showMetadata, text, readEditorBody]);
 
   // Custom UI Management
   const [notesText, setNotesText] = useState('');
@@ -532,7 +534,9 @@ function App() {
   }, [activeFileHandle, readerEditReturn, showToast]);
 
   const editorRef = React.useRef(null);
-  const editorFileId = activeFileHandle?.path || activeFileHandle?.handle || activeFileHandle?.name || String(activeFileHandle || 'default');
+  const editorRelocationRef = useRef(null);
+  const editorFileId = (editorRelocationRef.current?.file === activeFileHandle
+    ? editorRelocationRef.current?.id : null) || activeFileHandle?.path || activeFileHandle?.handle || activeFileHandle?.name || String(activeFileHandle || 'default');
   const flushDraft = useCallback(() => editorRef.current?.flushPendingDraft() !== false, []);
   const saveBeforeSwitchRef = useRef(null);
   const standalonePersistenceRef = useRef(null);
@@ -929,13 +933,9 @@ function App() {
     handleCreateCard,
     handleOpenLink,
     handleCreateFileWithTag,
-    handleMetadataUpdate,
     handleRefreshTree,
   } = useProjectActions({
     text,
-    setText,
-    textRef,
-    latestMetadataRef,
     projectHandle,
     setProjectHandle,
     fileTree,
@@ -1013,6 +1013,7 @@ function App() {
       }
     },
     onFileBaselineEstablished: () => {
+      editorRelocationRef.current = null;
       editorPublicationRef.current = null;
       restoreReviewRef.current = null;
       setRestoreReview(null);
@@ -1182,14 +1183,67 @@ function App() {
   });
 
 
-  const handleTextChange = useCallback((newContent, rememberEditorBody = true) => {
+  const handleTextChange = useCallback(newContent => {
     const content = showMetadata ? newContent : serializeNote(newContent, latestMetadataRef.current);
-    editorPublicationRef.current = !showMetadata && rememberEditorBody
+    editorPublicationRef.current = !showMetadata
       ? { file: activeFileHandle, content, body: newContent }
       : null;
     textRef.current = content;
     setText(content);
   }, [activeFileHandle, showMetadata]);
+
+  const handleMetadataUpdate = metadata => enqueueSave(async () => {
+    if (!sameFileTarget(activeFileHandle, activeFileHandleRef.current)) return;
+    if (!flushDraft()) {
+      showToast('日本語入力を確定してからタグや書誌情報を変更してください。');
+      return;
+    }
+    if (externalConflictRef.current || managedWriteInProgressRef.current || !assessSaveEligibility({
+      activeFileHandle, baselineFileHandle: baselineFileHandleRef.current, reviewGate: restoreReviewRef.current,
+    }).allowed) {
+      showToast('原稿の保存先や復元状態を確認してからタグや書誌情報を変更してください。');
+      return;
+    }
+    const body = readEditorBody(activeFileHandle, textRef.current);
+    const content = serializeNote(body, metadata);
+    // 新しいメタデータを先に反映し、書き込み中に続けて入力した本文にも引き継ぐ。
+    latestMetadataRef.current = metadata;
+    editorPublicationRef.current = { file: activeFileHandle, content, body };
+    textRef.current = content;
+    setText(content);
+
+    try {
+      await fileSystem.writeFile(activeFileHandle, content, {
+        disableJournal: settings?.enableJournaling === false,
+        expectedContent: lastSavedTextRef.current,
+      });
+      lastSavedTextRef.current = content;
+      setLastSaved(new Date());
+      const newHandle = await autoOrganizeFile(activeFileHandle, metadata);
+      if (newHandle && newHandle !== activeFileHandle) {
+        editorRelocationRef.current = { file: newHandle, id: editorFileId };
+        if (editorPublicationRef.current?.file === activeFileHandle) editorPublicationRef.current.file = newHandle;
+        activeFileHandleRef.current = newHandle;
+        baselineFileHandleRef.current = newHandle;
+        setActiveFileHandle(newHandle);
+      }
+      await refreshMaterials();
+    } catch (error) {
+      console.error('Metadata update failed:', error);
+      if (String(error?.message || error).includes('EXTERNAL_MODIFICATION')) {
+        externalConflictRef.current = true;
+        try {
+          const externalText = await fileSystem.readFile(activeFileHandle);
+          setExternalConflict({ fileHandle: activeFileHandle, nexusText: textRef.current, externalText });
+        } catch (readError) {
+          console.error('Failed to read externally updated file:', readError);
+        }
+        showToast('外部更新を検知したため、タグや書誌情報の保存を停止しました。');
+      } else {
+        showToast('タグや書誌情報を保存できませんでした。');
+      }
+    }
+  });
 
   const handleConfirmKnowledge = useCallback(async (metadata) => {
     if (!activeFileHandle) return;
@@ -1333,16 +1387,18 @@ function App() {
     // For now, just prevent default
   };
 
-  const handleInsertLink = (term, index) => {
-    // This function is called from LinkPanel to insert a link at a specific index
-    // Note: index is based on the current text content
-    // We need to be careful if text has changed, but LinkPanel debounces updates
-
-    const before = text.substring(0, index);
-    const after = text.substring(index + term.length);
-    const newText = `${before} [[${term}]]${after} `;
-
-    handleTextChange(newText, false);
+  const handleInsertLink = (term, index, scannedBody) => {
+    if (!sameFileTarget(activeFileHandle, activeFileHandleRef.current) || !flushDraft()) {
+      showToast('日本語入力を確定してからリンクを挿入してください。');
+      return;
+    }
+    const body = readEditorBody(activeFileHandle, textRef.current);
+    if (body !== scannedBody || body.slice(index, index + term.length) !== term) {
+      showToast('本文が変更されたため、リンク候補を再検出します。');
+      return;
+    }
+    const linkedBody = `${body.slice(0, index)}[[${term}]]${body.slice(index + term.length)}`;
+    handleTextChange(showMetadata ? serializeNote(linkedBody, parseNote(textRef.current).metadata) : linkedBody);
   };
 
 
@@ -1658,7 +1714,7 @@ function App() {
                           activeFile={activeFileHandle}
                           allFiles={allMaterialFiles}
                           linkGraph={linkGraph}
-                          currentText={debouncedText}
+                          currentText={showMetadata ? parsedNote.body : editorValue}
                           onOpenLink={handleOpenLink}
                           onInsertLink={handleInsertLink}
                         />
