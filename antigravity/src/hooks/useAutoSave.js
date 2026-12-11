@@ -13,7 +13,9 @@ import { assessSaveEligibility } from '../utils/saveSafety.mjs';
  * periodic snapshot creation, and nexus-project.json loading.
  */
 export function useAutoSave({
+  enqueueSave,
   text,
+  textRef,
   debouncedText,
   isProjectMode,
   activeFileHandle,
@@ -55,12 +57,10 @@ export function useAutoSave({
     // ★ 同一内容なら保存しない（無駄な I/O 回避）
     if (debouncedText === lastSavedTextRef.current) return;
 
-    // 保存対象と本文を一組で固定する。ファイル切替後にRefを個別に読むと、
-    // 別章のハンドルと本文が混ざる可能性がある。
+    // 予約時のファイルと本文で、順番待ち後にこの予約がまだ有効か確かめる。
     const saveJob = {
       fileHandle: activeFileHandle,
       text: debouncedText,
-      expectedContent: lastSavedTextRef.current,
     };
 
     // ★ ファイルサイズに応じてスロットルを変える。
@@ -75,14 +75,19 @@ export function useAutoSave({
     const now = Date.now();
     const elapsed = now - lastSaveTimeRef.current;
 
-    const doSave = async () => {
+    const doSave = () => enqueueSave(async () => {
       const tStart = perfNow();
+      const currentText = textRef.current;
       if (!isAutoSaveJobCurrent(
         saveJob,
         activeFileHandleRef.current,
         debouncedTextRef.current,
         externalConflictRef?.current || managedWriteInProgressRef?.current,
-      )) {
+      ) || !assessSaveEligibility({
+        activeFileHandle: saveJob.fileHandle,
+        baselineFileHandle: baselineFileHandleRef?.current,
+        reviewGate: saveReviewGateRef?.current,
+      }).allowed || !currentText || currentText === lastSavedTextRef.current) {
         perfMeasure('useAutoSave.doSave', tStart, { ok: false, skipped: 'stale-job' });
         return;
       }
@@ -91,25 +96,25 @@ export function useAutoSave({
         // ジャーナリング設定を反映
         const options = {
           disableJournal: settings?.enableJournaling === false,
-          expectedContent: saveJob.expectedContent,
+          expectedContent: lastSavedTextRef.current,
         };
 
-        await fileSystem.writeFile(saveJob.fileHandle, saveJob.text, options);
+        await fileSystem.writeFile(saveJob.fileHandle, currentText, options);
         if (sameFileTarget(saveJob.fileHandle, activeFileHandleRef.current)) {
           setLastSaved(new Date());
-          lastSavedTextRef.current = saveJob.text;
+          lastSavedTextRef.current = currentText;
         }
         lastSaveTimeRef.current = Date.now();
         perfMeasure('useAutoSave.doSave', tStart, {
           ok: true,
-          textLength: saveJob.text.length,
+          textLength: currentText.length,
           throttleMs,
           elapsed,
         });
       } catch (error) {
         perfMeasure('useAutoSave.doSave', tStart, {
           ok: false,
-          textLength: saveJob.text.length,
+          textLength: currentText.length,
           throttleMs,
           elapsed,
           error: String(error),
@@ -119,7 +124,7 @@ export function useAutoSave({
           if (externalConflictRef) externalConflictRef.current = true;
           try {
             const externalText = await fileSystem.readFile(saveJob.fileHandle);
-            onExternalConflict?.({ fileHandle: saveJob.fileHandle, nexusText: saveJob.text, externalText });
+            onExternalConflict?.({ fileHandle: saveJob.fileHandle, nexusText: currentText, externalText });
           } catch (readError) {
             console.error('Failed to read externally updated file:', readError);
           }
@@ -128,7 +133,7 @@ export function useAutoSave({
           showToast('⚠️ 自動保存に失敗しました');
         }
       }
-    };
+    });
 
     if (elapsed >= throttleMs) {
       // 前回保存から規定時間経過 → 即保存
@@ -138,7 +143,7 @@ export function useAutoSave({
       const timer = setTimeout(doSave, throttleMs - elapsed);
       return () => clearTimeout(timer);
     }
-  }, [debouncedText, isProjectMode, activeFileHandle, setLastSaved, lastSavedTextRef, showToast, activeFileHandleRef, debouncedTextRef, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, managedWriteInProgressRef]);
+  }, [enqueueSave, textRef, debouncedText, isProjectMode, activeFileHandle, setLastSaved, lastSavedTextRef, showToast, activeFileHandleRef, debouncedTextRef, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, managedWriteInProgressRef]);
 
   // Auto-snapshot: 5分間隔 or 500文字以上の変更で自動スナップショット
   const lastSnapshotRef = useRef({ text: '', time: 0 });

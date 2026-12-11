@@ -507,6 +507,16 @@ function App() {
 
   const [lastSaved, setLastSaved] = useState(null);
   const lastSavedTextRef = useRef('');
+  const pendingSaveRef = useRef(null);
+  const enqueueSave = useCallback(save => {
+    const result = Promise.resolve(pendingSaveRef.current).then(save);
+    const settled = result.catch(() => {});
+    pendingSaveRef.current = settled;
+    void settled.then(() => {
+      if (pendingSaveRef.current === settled) pendingSaveRef.current = null;
+    });
+    return result;
+  }, []);
   const externalConflictRef = useRef(false);
   const managedWriteInProgressRef = useRef(false);
   const [externalConflict, setExternalConflict] = useState(null);
@@ -527,6 +537,7 @@ function App() {
   const saveBeforeSwitchRef = useRef(null);
   const standalonePersistenceRef = useRef(null);
   const prepareToLeaveFile = useCallback(async () => {
+    if (pendingSaveRef.current) await pendingSaveRef.current;
     if (!flushDraft()) {
       showToast('日本語入力を確定してから操作してください。');
       return false;
@@ -955,6 +966,7 @@ function App() {
   });
 
   const fileOps = useFileOperations({
+    enqueueSave,
     text,
     textRef,
     flushDraft,
@@ -1149,7 +1161,9 @@ function App() {
   });
 
   useAutoSave({
+    enqueueSave,
     text,
+    textRef,
     debouncedText,
     isProjectMode,
     activeFileHandle,
@@ -1254,6 +1268,7 @@ function App() {
   useEffect(() => {
     if (isElectron && window.api?.onCloseRequested) {
       return window.api.onCloseRequested(async () => {
+        if (pendingSaveRef.current) await pendingSaveRef.current;
         if (!flushDraft()) {
           window.api.closeCancelled();
           showToast('日本語入力を確定してから終了してください。');
@@ -1303,7 +1318,7 @@ function App() {
       const saved = activeFileHandleRef.current
         ? lastSavedTextRef.current
         : standalonePersistenceRef.current?.savedStandaloneText.current;
-      if (!flushed || textRef.current !== (saved ?? '')) {
+      if (!flushed || pendingSaveRef.current || textRef.current !== (saved ?? '')) {
         e.preventDefault();
         e.returnValue = '';
       }

@@ -17,6 +17,7 @@ const pathEndsWithFile = (path, fileName) => normalizeManifestFileName(path).end
  * Extracted from App.jsx to reduce component size.
  */
 export function useFileOperations({
+  enqueueSave,
   text,
   textRef,
   flushDraft,
@@ -55,11 +56,12 @@ export function useFileOperations({
   onFileBaselineEstablished,
 }) {
   const handleSaveFileRef = useRef(null);
-  const isSavingRef = useRef(false);
   const openRequestRef = useRef(0);
 
-  const handleSaveFile = useCallback(async ({ organize = true } = {}) => {
-    if (isSavingRef.current || !flushDraft()) return false;
+  const handleSaveFile = useCallback(({ organize = true } = {}) => enqueueSave(async () => {
+    const currentFile = activeFileHandleRef.current;
+    if ((activeFileHandle || currentFile) && !sameFileTarget(activeFileHandle, currentFile)) return false;
+    if (!flushDraft()) return false;
     const text = textRef.current;
     if (externalConflictRef?.current) {
       showToast('⚠️ 外部更新を検知しています。再読込するまで保存しません。');
@@ -79,7 +81,6 @@ export function useFileOperations({
         return false;
       }
     }
-    isSavingRef.current = true;
     try {
       if (activeFileHandle && projectHandle) {
         const { metadata } = parseNote(text);
@@ -120,10 +121,8 @@ export function useFileOperations({
         showToast('ファイルの保存に失敗しました。');
       }
       return false;
-    } finally {
-      isSavingRef.current = false;
     }
-  }, [flushDraft, textRef, activeFileHandle, projectHandle, autoOrganizeFile, setActiveFileHandle, refreshMaterials, setLastSaved, lastSavedTextRef, showToast, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, onSaveBlocked]);
+  }), [enqueueSave, flushDraft, textRef, activeFileHandleRef, activeFileHandle, projectHandle, autoOrganizeFile, setActiveFileHandle, refreshMaterials, setLastSaved, lastSavedTextRef, showToast, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, onSaveBlocked]);
 
   // Keep ref in sync
   handleSaveFileRef.current = handleSaveFile;
