@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
     getSnapshots,
+    canSnapshot,
+    loadSnapshotContent,
     clearSnapshots,
     getSnapshotGroups,
     deleteSnapshotGroups,
@@ -10,6 +12,8 @@ import {
 const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow }) => {
     const [snapshots, setSnapshots] = useState([]);
     const [loading, setLoading] = useState(false);
+    const [loadError, setLoadError] = useState(false);
+    const previewRequest = useRef(0);
     const [previewId, setPreviewId] = useState(null);
     const [diffView, setDiffView] = useState(null);
     const [storageInfo, setStorageInfo] = useState({ snapshotBytes: 0, draftBytes: 0, otherBytes: 0, totalBytes: 0 });
@@ -19,18 +23,26 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
     const [managerFilter, setManagerFilter] = useState('all');
     const [openedAt] = useState(() => Date.now());
 
-    const calculateStorageUsage = () => {
-        return getLocalStorageBreakdown();
-    };
-
     const loadManager = useCallback(async () => {
-        setSnapshotGroups(await getSnapshotGroups());
-        setStorageInfo(calculateStorageUsage());
+        const groups = await getSnapshotGroups();
+        const local = getLocalStorageBreakdown();
+        const diskBytes = groups.reduce((sum, group) => sum + (group.diskBytes ?? 0), 0);
+        setSnapshotGroups(groups);
+        setStorageInfo({
+            ...local,
+            snapshotBytes: local.snapshotBytes + diskBytes,
+            totalBytes: local.totalBytes + diskBytes,
+        });
     }, []);
 
     const openManager = async () => {
-        await loadManager();
-        setShowManager(true);
+        try {
+            await loadManager();
+            setShowManager(true);
+        } catch (error) {
+            console.error('Failed to load snapshot groups:', error);
+            showToast?.('スナップショットの一覧を読み込めませんでした。');
+        }
     };
 
     const handleDeleteSelected = async () => {
@@ -42,11 +54,15 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
             `${selected.length}ファイル、${count}件（${formatBytes(bytes)}）のスナップショットを削除します。\n原稿ファイル本体は削除されません。`
         );
         if (!confirmed) return;
-        const removed = await deleteSnapshotGroups(selected.map(group => group.filePath));
-        setSelectedPaths(new Set());
-        await loadManager();
-        await loadSnapshots();
-        if (showToast) showToast(`${removed.snapshotCount}件のスナップショットを削除しました`);
+        try {
+            const removed = await deleteSnapshotGroups(selected.map(group => group.filePath));
+            setSelectedPaths(new Set());
+            await loadSnapshots();
+            showToast?.(`${removed.snapshotCount}件のスナップショットを削除しました`);
+        } catch (error) {
+            console.error('Failed to delete snapshot groups:', error);
+            showToast?.('スナップショットを削除できませんでした。');
+        }
     };
 
     const formatBytes = (bytes) => {
@@ -62,31 +78,42 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
             return;
         }
         setLoading(true);
+        setLoadError(false);
         try {
-            const list = await getSnapshots(filePath);
-            setSnapshots(list);
-            setStorageInfo(calculateStorageUsage());
-        } catch (e) {
-            console.error('Failed to load snapshots:', e);
-            setSnapshots([]);
+            setSnapshots(await getSnapshots(filePath));
+            void loadManager().catch(error => console.error('Failed to load snapshot usage:', error));
+        } catch (error) {
+            console.error('Failed to load snapshots:', error);
+            setLoadError(true);
+        } finally {
+            setLoading(false);
         }
-        setLoading(false);
-    }, [filePath]);
+    }, [filePath, loadManager]);
 
     useEffect(() => {
         loadSnapshots();
     }, [loadSnapshots]);
 
-    const handlePreview = (snapshot) => {
+    const handlePreview = async (snapshot) => {
+        const request = ++previewRequest.current;
         if (previewId === snapshot.id) {
             setPreviewId(null);
             setDiffView(null);
             return;
         }
+        let content;
+        try {
+            content = await loadSnapshotContent(snapshot);
+        } catch (error) {
+            console.error('Failed to read snapshot:', error);
+            showToast?.('スナップショットの本文を読み込めませんでした。');
+            return;
+        }
+        if (request !== previewRequest.current) return;
+
         setPreviewId(snapshot.id);
-        // 簡易diff: 行単位で比較
         const currentLines = (currentText || '').split('\n');
-        const snapshotLines = (snapshot.content || '').split('\n');
+        const snapshotLines = content.split('\n');
         const maxLen = Math.max(currentLines.length, snapshotLines.length);
         const diffs = [];
         for (let i = 0; i < maxLen; i++) {
@@ -99,12 +126,15 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
         setDiffView({ snapshotId: snapshot.id, diffs, totalDiffs: diffs.length });
     };
 
-    const handleRestore = (snapshot) => {
-        if (onRestore) {
-            onRestore(snapshot.content, snapshot);
-            if (showToast) showToast(`${formatTime(snapshot.timestamp)} の状態に復元しました`);
+    const handleRestore = async snapshot => {
+        if (!onRestore) return;
+        try {
+            if (!await onRestore(await loadSnapshotContent(snapshot), snapshot)) return;
             setPreviewId(null);
             setDiffView(null);
+        } catch (error) {
+            console.error('Failed to restore snapshot:', error);
+            showToast?.('スナップショットを復元できませんでした。');
         }
     };
 
@@ -112,13 +142,15 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
         if (!filePath) return;
         try {
             await clearSnapshots(filePath);
-            setSnapshots([]);
-            setStorageInfo(calculateStorageUsage());
-            if (showToast) showToast('履歴をクリアしました');
-        } catch (e) {
-            console.error('Failed to clear snapshots:', e);
+            await loadSnapshots();
+            showToast?.('履歴をクリアしました');
+        } catch (error) {
+            console.error('Failed to clear snapshots:', error);
+            showToast?.('履歴を消去できませんでした。');
         }
     };
+
+    const snapshotAvailable = canSnapshot(currentText?.length ?? 0);
 
     const formatTime = (ts) => {
         const d = new Date(ts);
@@ -165,14 +197,19 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
                 <div style={{ display: 'flex', gap: '6px' }}>
                     {!showManager && onSaveNow && currentText && (
                         <button
-                            disabled={currentText.length > 100000}
-                            title={currentText.length > 100000 ? '10万字を超える本文は現在の保存方式ではスナップショットにできません' : '現在の本文をスナップショットに保存'}
+                            disabled={!snapshotAvailable}
+                            title={snapshotAvailable ? '現在の本文をスナップショットに保存' : '10万字を超える履歴はElectron版で保存できます'}
                             onClick={async () => {
-                                await onSaveNow();
-                                await loadSnapshots();
-                                if (showToast) showToast('スナップショットを保存しました');
+                                try {
+                                    if (!await onSaveNow()) return;
+                                    await loadSnapshots();
+                                    showToast?.('スナップショットを保存しました');
+                                } catch (error) {
+                                    console.error('Failed to save snapshot:', error);
+                                    showToast?.('スナップショットを保存できませんでした。');
+                                }
                             }}
-                            style={{ border: '1px solid var(--border-color)', background: 'transparent', borderRadius: '4px', padding: '2px 8px', fontSize: '10px', cursor: currentText.length > 100000 ? 'not-allowed' : 'pointer' }}
+                            style={{ border: '1px solid var(--border-color)', background: 'transparent', borderRadius: '4px', padding: '2px 8px', fontSize: '10px', cursor: snapshotAvailable ? 'pointer' : 'not-allowed' }}
                         >
                             今すぐ保存
                         </button>
@@ -248,11 +285,13 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
                 <div style={{ padding: '20px', textAlign: 'center', color: '#999', fontSize: '12px' }}>
                     読み込み中...
                 </div>
+            ) : loadError ? (
+                <div role="alert" style={{ padding: '20px' }}>スナップショットの一覧を読み込めませんでした。</div>
             ) : snapshots.length === 0 ? (
                 <div style={{ padding: '20px', textAlign: 'center', color: '#999', fontSize: '12px' }}>
                     スナップショットはまだありません。<br />
                     <span style={{ fontSize: '11px' }}>5分ごと、または大きな変更時に自動保存されます。</span>
-                    {currentText?.length > 100000 && <><br /><span style={{ color: '#b42318', fontSize: '11px' }}>この本文は10万字を超えるため、現在の方式では保存対象外です。</span></>}
+                    {!snapshotAvailable && <><br /><span style={{ color: '#b42318', fontSize: '11px' }}>10万字を超える履歴はElectron版で保存できます。</span></>}
                 </div>
             ) : (
                 <div style={{ flex: 1, overflowY: 'auto', padding: '8px' }}>
@@ -281,7 +320,7 @@ const SnapshotPanel = ({ filePath, currentText, onRestore, showToast, onSaveNow 
                                 <div>
                                     <div style={{ fontWeight: 'bold' }}>{formatTime(snap.timestamp)}</div>
                                     <div style={{ fontSize: '10px', color: '#888', marginTop: '2px' }}>
-                                        {formatAgo(snap.timestamp)} · {snap.charCount || snap.content?.length || 0}文字
+                                        {formatAgo(snap.timestamp)} · {(snap.charCount ?? snap.content?.length ?? 0).toLocaleString()}文字{snap.onDisk ? '（ディスク保存）' : ''}
                                     </div>
                                 </div>
                                 <span style={{ fontSize: '10px', color: '#aaa' }}>

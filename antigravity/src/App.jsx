@@ -47,7 +47,7 @@ import TodoPanel from './components/TodoPanel';
 import SnapshotPanel from './components/SnapshotPanel';
 import AIKnowledgeManager from './components/AIKnowledgeManager';
 import AIEditRequestPanel from './components/AIEditRequestPanel';
-import { saveSnapshot } from './utils/snapshotStore';
+import { saveSnapshot, snapshotFilePath } from './utils/snapshotStore';
 import './components/LinkPanel.css';
 import KnowledgeSuggestionBanner from './components/KnowledgeSuggestionBanner';
 import AuditReportWindow from './components/AuditReportWindow';
@@ -1162,7 +1162,6 @@ function App() {
 
   useAutoSave({
     enqueueSave,
-    text,
     textRef,
     debouncedText,
     isProjectMode,
@@ -1978,34 +1977,52 @@ function App() {
                     />
                   ) : sidebarTab === 'snapshots' ? (
                     <SnapshotPanel
-                      filePath={activeFileHandle ? (typeof activeFileHandle === 'string' ? activeFileHandle : (activeFileHandle.handle || activeFileHandle.name || null)) : null}
+                      key={editorFileId}
+                      filePath={snapshotFilePath(activeFileHandle)}
                       currentText={debouncedText}
-                      onRestore={async (content, snapshot) => {
-                        if (!activeFileHandle) {
-                          showToast('保存先ファイルを確認できないため復元できません。');
-                          return;
+                      onRestore={(content, snapshot) => enqueueSave(async () => {
+                        if (!sameFileTarget(activeFileHandle, activeFileHandleRef.current) || !flushDraft()) {
+                          showToast('原稿を開き直すか、日本語入力を確定してから復元してください。');
+                          return false;
                         }
-                        try {
-                          const diskText = await fileSystem.readFile(activeFileHandle);
-                          const review = createRestoreReview({
+                        const previousText = textRef.current;
+                        const diskText = await fileSystem.readFile(activeFileHandle);
+                        if (!sameFileTarget(activeFileHandle, activeFileHandleRef.current)
+                          || !flushDraft() || textRef.current !== previousText) {
+                          showToast('復元準備中に原稿が変更されたため、復元を中止しました。');
+                          return false;
+                        }
+                        const review = {
+                          ...createRestoreReview({
                             fileHandle: activeFileHandle,
                             fileName: displayFileName(activeFileHandle),
                             diskText,
                             restoredText: content,
-                            snapshotTimestamp: snapshot?.timestamp,
-                          });
-                          restoreReviewRef.current = review;
-                          setRestoreReview(review);
-                          setText(content);
-                          setDebouncedText(content);
-                        } catch (error) {
-                          showToast(`復元準備に失敗しました: ${error?.message || error}`);
-                        }
-                      }}
+                            snapshotTimestamp: snapshot.timestamp,
+                          }),
+                          previousText: restoreReviewRef.current?.previousText ?? previousText,
+                          previousPublication: restoreReviewRef.current
+                            ? restoreReviewRef.current.previousPublication
+                            : editorPublicationRef.current,
+                        };
+                        restoreReviewRef.current = review;
+                        editorPublicationRef.current = null;
+                        latestMetadataRef.current = parseNote(content).metadata;
+                        textRef.current = content;
+                        debouncedTextRef.current = content;
+                        setRestoreReview(review);
+                        setText(content);
+                        setDebouncedText(content);
+                        return true;
+                      })}
                       showToast={showToast}
                       onSaveNow={async () => {
-                        const fp = activeFileHandle ? (typeof activeFileHandle === 'string' ? activeFileHandle : (activeFileHandle.handle || activeFileHandle.name || '')) : '';
-                        if (fp && debouncedText) await saveSnapshot(fp, debouncedText, debouncedText.length);
+                        if (!sameFileTarget(activeFileHandle, activeFileHandleRef.current) || !flushDraft()) {
+                          showToast('日本語入力を確定してからスナップショットを保存してください。');
+                          return false;
+                        }
+                        const currentText = textRef.current;
+                        return saveSnapshot(snapshotFilePath(activeFileHandle), currentText, currentText.length);
                       }}
                     />
                   ) : sidebarTab === 'settings' ? (
@@ -2598,26 +2615,36 @@ function App() {
       <RestoreReviewModal
         review={restoreReview}
         onContinue={() => setRestoreReview(null)}
-        onCancel={() => {
+        onCancel={() => enqueueSave(async () => {
           const review = restoreReviewRef.current;
-          if (!review) return;
-          setText(review.diskText);
-          setDebouncedText(review.diskText);
+          if (!review || !sameFileTarget(review.fileHandle, activeFileHandleRef.current)) return;
+          const previousText = review.previousText ?? review.diskText;
+          editorPublicationRef.current = review.previousPublication ?? null;
+          latestMetadataRef.current = parseNote(previousText).metadata;
+          textRef.current = previousText;
+          debouncedTextRef.current = previousText;
+          setText(previousText);
+          setDebouncedText(previousText);
           lastSavedTextRef.current = review.diskText;
           baselineFileHandleRef.current = review.fileHandle;
           restoreReviewRef.current = null;
           setRestoreReview(null);
           showToast('スナップショット復元を取り消しました');
-        }}
-        onSave={async () => {
+        })}
+        onSave={() => enqueueSave(async () => {
           const review = restoreReviewRef.current;
-          if (!review) return;
+          if (!review || !sameFileTarget(review.fileHandle, activeFileHandleRef.current)) return;
+          if (!flushDraft()) {
+            showToast('日本語入力を確定してから保存してください。');
+            return;
+          }
+          const restoredText = textRef.current;
           try {
-            await fileSystem.writeFile(review.fileHandle, textRef.current, {
+            await fileSystem.writeFile(review.fileHandle, restoredText, {
               disableJournal: settings?.enableJournaling === false,
               expectedContent: review.diskText,
             });
-            lastSavedTextRef.current = textRef.current;
+            lastSavedTextRef.current = restoredText;
             baselineFileHandleRef.current = review.fileHandle;
             restoreReviewRef.current = null;
             setRestoreReview(null);
@@ -2633,7 +2660,7 @@ function App() {
               showToast(`保存できませんでした: ${error?.message || error}`);
             }
           }
-        }}
+        })}
       />
 
       {showReader && (

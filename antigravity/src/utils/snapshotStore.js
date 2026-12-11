@@ -1,9 +1,7 @@
 /**
  * snapshotStore.js
- * 
- * localStorage を使ったスナップショット保存。
- * ファイルごとに最大50世代保持（FIFO）。
- * 同期的に動作するのでハングしない。
+ *
+ * 短い原稿は従来の localStorage、長い原稿は Electron のユーザーデータ領域に保存。
  */
 
 const MAX_SNAPSHOTS = 50;
@@ -34,21 +32,27 @@ function writeList(filePath, list) {
         console.warn('localStorage full, trimming snapshots:', e.message);
         try {
             localStorage.setItem(makeKey(filePath), JSON.stringify(list.slice(-10)));
-        } catch { /* give up */ }
+        } catch { throw e; }
     }
 }
 
-// ★ snapshot は localStorage に 全文 × 最大50世代 を保存する。
-//    42万字 × 50世代 = 最大21MB、しかも localStorage は同期 API。
-//    JSON.stringify → setItem の間、メインスレッドがブロックされる。
-//    大規模テキストではスキップする。
 const SNAPSHOT_CHAR_LIMIT = 100000;
+
+const diskStore = () => globalThis.window?.api?.snapshots;
+
+export function canSnapshot(length) {
+    return length <= SNAPSHOT_CHAR_LIMIT || Boolean(diskStore());
+}
+
+export function snapshotFilePath(handle) {
+    return typeof handle === 'string' ? handle : handle?.handle || handle?.path || handle?.name || '';
+}
 
 function storageEntryBytes(key, value) {
     return (String(key || '').length + String(value || '').length) * 2;
 }
 
-export async function getSnapshotGroups() {
+function getLocalSnapshotGroups() {
     const groups = [];
     try {
         for (let i = 0; i < localStorage.length; i++) {
@@ -71,14 +75,32 @@ export async function getSnapshotGroups() {
     } catch (error) {
         console.warn('Failed to enumerate snapshots:', error);
     }
-    return groups.sort((a, b) => a.filePath.localeCompare(b.filePath, 'ja'));
+    return groups;
+}
+
+export async function getSnapshotGroups() {
+    const groups = new Map(getLocalSnapshotGroups().map(group => [group.filePath, group]));
+    for (const disk of (await diskStore()?.groups()) ?? []) {
+        const local = groups.get(disk.filePath);
+        groups.set(disk.filePath, {
+            ...disk,
+            storageKey: local?.storageKey ?? disk.filePath,
+            count: disk.count + (local?.count ?? 0),
+            bytes: disk.bytes + (local?.bytes ?? 0),
+            diskBytes: disk.bytes,
+            oldestAt: Math.min(disk.oldestAt, local?.oldestAt ?? disk.oldestAt),
+            newestAt: Math.max(disk.newestAt, local?.newestAt ?? disk.newestAt),
+        });
+    }
+    return [...groups.values()].sort((a, b) => a.filePath.localeCompare(b.filePath, 'ja'));
 }
 
 export async function deleteSnapshotGroups(filePaths) {
     const targets = new Set(filePaths || []);
-    const groups = await getSnapshotGroups();
-    const selected = groups.filter(group => targets.has(group.filePath));
-    selected.forEach(group => localStorage.removeItem(group.storageKey));
+    const selected = (await getSnapshotGroups()).filter(group => targets.has(group.filePath));
+    await diskStore()?.deleteGroups([...targets]);
+    getLocalSnapshotGroups().filter(group => targets.has(group.filePath))
+        .forEach(group => localStorage.removeItem(group.storageKey));
     return {
         groupCount: selected.length,
         snapshotCount: selected.reduce((sum, group) => sum + group.count, 0),
@@ -105,32 +127,38 @@ export function getLocalStorageBreakdown() {
 }
 
 export async function saveSnapshot(filePath, content, charCount) {
-    if (content && content.length > SNAPSHOT_CHAR_LIMIT) {
-        // 大規模テキストは localStorage に載せない
-        return;
+    if (!filePath || !content) return false;
+    if (content.length > SNAPSHOT_CHAR_LIMIT) {
+        const disk = diskStore();
+        if (!disk) return false;
+        await disk.save(filePath, content);
+        return true;
     }
     const list = readList(filePath);
-    list.push({
-        id: Date.now(),
-        filePath,
-        content,
-        charCount,
-        timestamp: Date.now()
-    });
+    const timestamp = Math.max(Date.now(), (Number(list.at(-1)?.id) || 0) + 1);
+    list.push({ id: timestamp, filePath, content, charCount, timestamp });
     if (list.length > MAX_SNAPSHOTS) {
         list.splice(0, list.length - MAX_SNAPSHOTS);
     }
     writeList(filePath, list);
+    return true;
 }
 
 export async function getSnapshots(filePath) {
     const list = readList(filePath);
-    list.sort((a, b) => b.timestamp - a.timestamp);
-    return list;
+    const disk = (await diskStore()?.list(filePath)) ?? [];
+    return [...list, ...disk.map(item => ({ ...item, onDisk: true }))]
+        .sort((a, b) => b.timestamp - a.timestamp);
+}
+
+export async function loadSnapshotContent(snapshot) {
+    if (!snapshot.onDisk) return snapshot.content;
+    const disk = diskStore();
+    if (!disk) throw new Error('スナップショットの保存先にアクセスできません。');
+    return disk.read(snapshot.filePath, snapshot.id);
 }
 
 export async function clearSnapshots(filePath) {
-    try {
-        localStorage.removeItem(makeKey(filePath));
-    } catch { /* ignore */ }
+    await diskStore()?.clear(filePath);
+    localStorage.removeItem(makeKey(filePath));
 }

@@ -19,6 +19,14 @@ contextBridge.exposeInMainWorld('api', {
         showInExplorer: (path) => ipcRenderer.invoke('fs:showInExplorer', toPath(path)),
         grep: (path, query, options = {}) => ipcRenderer.invoke('fs:grep', toPath(path), query, options),
     },
+    snapshots: {
+        save: (filePath, content) => ipcRenderer.invoke('snapshots:save', filePath, content),
+        list: filePath => ipcRenderer.invoke('snapshots:list', filePath),
+        read: (filePath, id) => ipcRenderer.invoke('snapshots:read', filePath, id),
+        clear: filePath => ipcRenderer.invoke('snapshots:clear', filePath),
+        groups: () => ipcRenderer.invoke('snapshots:groups'),
+        deleteGroups: filePaths => ipcRenderer.invoke('snapshots:deleteGroups', filePaths),
+    },
     system: {
         getFonts: () => ipcRenderer.invoke('system:getFonts'),
         launchApp: (appPath) => ipcRenderer.invoke('system:launchApp', appPath)

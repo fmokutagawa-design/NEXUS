@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { fileSystem } from '../utils/fileSystem';
-import { saveSnapshot } from '../utils/snapshotStore';
+import { canSnapshot, saveSnapshot, snapshotFilePath } from '../utils/snapshotStore';
 import { perfNow, perfMeasure } from '../utils/perfProbe';
 import { isAutoSaveJobCurrent } from '../utils/autoSaveSafety.mjs';
 import { sameFileTarget } from '../utils/readerEditSession.mjs';
@@ -14,7 +14,6 @@ import { assessSaveEligibility } from '../utils/saveSafety.mjs';
  */
 export function useAutoSave({
   enqueueSave,
-  text,
   textRef,
   debouncedText,
   isProjectMode,
@@ -145,64 +144,51 @@ export function useAutoSave({
     }
   }, [enqueueSave, textRef, debouncedText, isProjectMode, activeFileHandle, setLastSaved, lastSavedTextRef, showToast, activeFileHandleRef, debouncedTextRef, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, managedWriteInProgressRef]);
 
-  // Auto-snapshot: 5分間隔 or 500文字以上の変更で自動スナップショット
-  const lastSnapshotRef = useRef({ text: '', time: 0 });
-
   useEffect(() => {
-    if (!isProjectMode || !activeFileHandle || !debouncedText) return;
+    const filePath = snapshotFilePath(activeFileHandle);
+    if (!isProjectMode || !filePath) return;
 
-    const filePath = typeof activeFileHandle === 'string'
-      ? activeFileHandle
-      : (activeFileHandle.handle || activeFileHandle.name || 'unknown');
+    // 入力が続いてもタイマーをリセットせず、開いているファイルの最新版を見る。
+    const interval = 5 * 60 * 1000;
+    const initialTime = Date.now();
+    let lastSnapshotText = '';
+    let lastSnapshotTime = initialTime;
+    let saving = false;
+    let reportedError = false;
 
-    const INTERVAL = 5 * 60 * 1000; // 5分
-    const CHAR_THRESHOLD = 500;
-
-    const timer = setInterval(() => {
+    const takeSnapshot = async (initial = false) => {
+      if (saving || saveReviewGateRef?.current
+        || !sameFileTarget(activeFileHandle, activeFileHandleRef.current)) return;
+      const currentText = textRef.current;
+      if (!currentText || !canSnapshot(currentText.length) || currentText === lastSnapshotText) return;
       const now = Date.now();
-      const lastText = lastSnapshotRef.current.text;
-      const lastTime = lastSnapshotRef.current.time;
+      if (!initial && lastSnapshotText && now - lastSnapshotTime < interval
+        && Math.abs(currentText.length - lastSnapshotText.length) < 500) return;
 
-      // Bug G, H 対策: closure の debouncedText ではなく Ref の最新値を使う
-      const currentText = debouncedTextRef.current;
-      if (!currentText) return;
-
-      const charDiff = Math.abs(currentText.length - lastText.length);
-      const timeDiff = now - lastTime;
-
-      if (timeDiff >= INTERVAL || charDiff >= CHAR_THRESHOLD) {
-        if (currentText !== lastText) {
-          const snapT0 = perfNow();
-          saveSnapshot(filePath, currentText, currentText.length)
-            .then(() => {
-              perfMeasure('useAutoSave.snapshot.tick', snapT0, { len: currentText.length });
-            })
-            .catch(e => {
-              perfMeasure('useAutoSave.snapshot.tick.fail', snapT0, { error: String(e) });
-              console.warn('Snapshot save failed:', e);
-            });
-          lastSnapshotRef.current = { text: currentText, time: now };
+      const start = perfNow();
+      saving = true;
+      try {
+        if (await saveSnapshot(filePath, currentText, currentText.length)) {
+          lastSnapshotText = currentText;
+          lastSnapshotTime = now;
+          reportedError = false;
+          perfMeasure('useAutoSave.snapshot.tick', start, { len: currentText.length });
         }
+      } catch (error) {
+        console.warn('Snapshot save failed:', error);
+        if (!reportedError && sameFileTarget(activeFileHandle, activeFileHandleRef.current)) {
+          showToast('スナップショットを保存できませんでした。');
+          reportedError = true;
+        }
+      } finally {
+        saving = false;
       }
-    }, 30000); // 30秒ごとにチェック
+    };
 
+    void takeSnapshot(true);
+    const timer = setInterval(takeSnapshot, 30000);
     return () => clearInterval(timer);
-  }, [debouncedText, isProjectMode, activeFileHandle, debouncedTextRef]);
-
-  // ファイル切替時にスナップショットの基準をリセット＋初回保存
-  useEffect(() => {
-    lastSnapshotRef.current = { text: text || '', time: Date.now() };
-    if (isProjectMode && activeFileHandle && text) {
-      const fp = typeof activeFileHandle === 'string'
-        ? activeFileHandle
-        : (activeFileHandle.handle || activeFileHandle.name || '');
-      if (fp) {
-        saveSnapshot(fp, text, text.length).catch(e =>
-          console.warn('Initial snapshot failed:', e)
-        );
-      }
-    }
-  }, [activeFileHandle]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isProjectMode, activeFileHandle, activeFileHandleRef, textRef, showToast, saveReviewGateRef]);
 
   // Load nexus-project.json when project opens
   useEffect(() => {

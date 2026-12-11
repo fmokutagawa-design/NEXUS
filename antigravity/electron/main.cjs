@@ -10,6 +10,7 @@ const {
     ValidationError,
     ConflictError,
 } = require('./atomicWrite.cjs');
+const { setupDiskSnapshotHandlers } = require('./diskSnapshots.cjs');
 const { setupTextlintHandlers } = require('./textlintMain.cjs');
 const { setupProjectLexiconHandlers } = require('./projectLexicon.cjs');
 const { createNativeJapaneseRunner } = require('./nativeJapaneseRunner.cjs');
@@ -428,6 +429,8 @@ ipcMain.handle('fs:getFileFingerprint', async (event, filePath) => {
         sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
     };
 });
+
+setupDiskSnapshotHandlers(ipcMain, path.join(app.getPath('userData'), 'snapshots'));
 
 // Write File Content (Text)
 // ★ atomic write 経由で書き込む。途中クラッシュで半端なファイルが残らない。
