@@ -34,12 +34,17 @@ export async function executeReplacementTransaction({
         throw new Error('置換中に外部編集との競合を検知したため、処理を停止しました');
       }
 
-      const result = await writeFile(change.path, change.after, { expectedContent: change.before });
-      if (result?.ok === false) throw new Error(`${change.name} の保存結果を確認できませんでした`);
+      try {
+        const result = await writeFile(change.path, change.after, { expectedContent: change.before });
+        if (result?.ok === false) throw new Error(`${change.name} の保存結果を確認できませんでした`);
+      } catch (error) {
+        if (String(error?.message).includes('WRITE_COMMIT_UNCERTAIN:')) written.push(change);
+        throw error;
+      }
 
+      written.push(change);
       const readBack = String(await readFile(change.path));
       if (readBack !== change.after) throw new Error(`${change.name} の保存後内容が一致しません`);
-      written.push(change);
       total += Number(change.count) || 0;
     }
 
@@ -50,7 +55,8 @@ export async function executeReplacementTransaction({
     const rollbackFailures = [];
     for (const change of [...written].reverse()) {
       try {
-        await writeFile(change.path, change.before, { expectedContent: change.after });
+        const result = await writeFile(change.path, change.before, { expectedContent: change.after, allowEmpty: true });
+        if (result?.ok === false) throw new Error('復元の書込みに失敗しました');
         const restored = String(await readFile(change.path));
         if (restored !== change.before) throw new Error('復元後内容が一致しません');
       } catch (rollbackError) {

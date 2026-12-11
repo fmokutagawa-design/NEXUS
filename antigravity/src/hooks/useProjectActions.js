@@ -31,6 +31,7 @@ export function useProjectActions({
   requestConfirm,
   openInputModal,
   handleOpenFile,
+  prepareToLeaveFile,
   handlePopOutTab,
   editorRef,
   setActiveTab,
@@ -130,7 +131,7 @@ export function useProjectActions({
 
     try {
       const dirHandle = await fileSystem.openProjectDialog();
-      if (!dirHandle) return;
+      if (!dirHandle || !await prepareToLeaveFile()) return;
 
       setProjectHandle(dirHandle);
 
@@ -141,7 +142,7 @@ export function useProjectActions({
       console.error('Failed to open project:', error);
       showToast('プロジェクトフォルダを開けませんでした。');
     }
-  }, [showToast, setProjectHandle]);
+  }, [showToast, prepareToLeaveFile, setProjectHandle]);
 
   const handleFileSelect = useCallback(async (fileHandle) => {
     try {
@@ -176,7 +177,7 @@ export function useProjectActions({
 
     try {
       const dirHandle = await fileSystem.openProjectDialog();
-      if (!dirHandle) return;
+      if (!dirHandle || !await prepareToLeaveFile()) return;
 
       const welcomeContent =
         '# 新規プロジェクトへようこそ\n\n' +
@@ -195,15 +196,14 @@ export function useProjectActions({
         console.warn("Could not save project handle to DB", err);
       }
 
-      setActiveFileHandle(welcomeFile);
-      setText(welcomeContent);
+      await handleOpenFile(welcomeFile, 'はじめに.txt');
 
       showToast('プロジェクトを作成しました！\n「はじめに.txt」を開いています。');
     } catch (error) {
       console.error('Failed to create project:', error);
       showToast('プロジェクトの作成に失敗しました。');
     }
-  }, [showToast, requestConfirm, setProjectHandle, setActiveFileHandle, setText]);
+  }, [showToast, requestConfirm, prepareToLeaveFile, setProjectHandle, handleOpenFile]);
 
   const handleCreateFileInProject = useCallback(async (parentHandleArg, fileName, initialContent = null) => {
     console.log('handleCreateFileInProject CALLED', { parentHandleArg, fileName });
@@ -376,12 +376,12 @@ export function useProjectActions({
       const sourceName = (typeof source === 'string') ? source : source.name;
 
       if (typeof source === 'string') {
-        const fileObj = allMaterialFiles.find(f => f.name === sourceName);
-        if (fileObj) sourceHandle = fileObj.handle;
-        else {
-          console.error("Source file not found in registry:", sourceName);
+        const matchingFiles = allMaterialFiles.filter(file => file.name === sourceName);
+        if (matchingFiles.length !== 1) {
+          showToast('移動元のファイルを一意に確認できません。');
           return;
         }
+        sourceHandle = matchingFiles[0].handle;
       }
 
       const targetHandle = target;
@@ -526,7 +526,7 @@ export function useProjectActions({
 
   // --- Resume project ---
   const handleResumeProject = useCallback(async () => {
-    if (!savedProjectHandle) return;
+    if (!savedProjectHandle || !await prepareToLeaveFile()) return;
 
     try {
       if (isNative) {
@@ -561,7 +561,7 @@ export function useProjectActions({
       await clearProjectHandle();
       setSavedProjectHandle(null);
     }
-  }, [savedProjectHandle, setProjectHandle, setFileTree, setIsProjectMode, setSavedProjectHandle, showToast]);
+  }, [savedProjectHandle, prepareToLeaveFile, setProjectHandle, setFileTree, setIsProjectMode, setSavedProjectHandle, showToast]);
 
   // --- Card creation ---
   const handleCreateCard = useCallback(async (filename, content) => {
@@ -571,22 +571,20 @@ export function useProjectActions({
     }
 
     try {
-      const newHandle = await fileSystem.createFile(projectHandle, filename);
-      await fileSystem.writeFile(newHandle, content);
+      const newHandle = await fileSystem.createFile(projectHandle, filename, content);
 
       const { metadata } = parseNote(content);
       const organizedHandle = await autoOrganizeFile(newHandle, metadata);
 
       await refreshMaterials();
-      setActiveFileHandle(organizedHandle);
-      setText(content);
+      await handleOpenFile(organizedHandle, filename);
       showToast(`カード「${filename}」を作成しました`);
 
     } catch (e) {
       console.error("Card creation failed", e);
       showToast("作成に失敗しました: " + e.message);
     }
-  }, [projectHandle, autoOrganizeFile, refreshMaterials, setActiveFileHandle, setText, showToast]);
+  }, [projectHandle, autoOrganizeFile, refreshMaterials, handleOpenFile, showToast]);
 
   // --- Outline jump ---
   const handleOutlineJump = useCallback((lineIndex) => {

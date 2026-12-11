@@ -1,3 +1,4 @@
+import UiIcon from './UiIcon';
 import React, { useRef, useImperativeHandle, forwardRef, useMemo, useEffect, useCallback, useLayoutEffect, useState } from 'react';
 import '../index.css';
 // ★ 約物フィルターを無効化したい場合、この import をコメントアウトしてください
@@ -12,6 +13,8 @@ import {
   cleanVerticalContentWidth,
   measureDetachedCleanVerticalWidth,
 } from '../utils/cleanEditorGeometry.mjs';
+import { readViewport, scrollViewport } from '../utils/editorViewport.mjs';
+import { editDisplayedText, sourceOffsetForDisplay } from '../utils/editorPages.mjs';
 import { calculateSubmissionEditorMetrics } from '../utils/submissionEditorMetrics';
 
 
@@ -68,6 +71,10 @@ function computeCharPositions(charArray, maxPerLine) {
   for (let i = 0; i < charArray.length; i++) {
     const char = charArray[i];
 
+    if (char === '\r') {
+      positions[i] = null;
+      continue;
+    }
     if (char === '\n') {
       positions[i] = null;
       line++;
@@ -149,14 +156,34 @@ function computeTotalLines(text, maxPerLine) {
 
 import ReactDOM from 'react-dom';
 
-const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissionLayout = null, onInsertRuby, onInsertLink, onSearchRequested, onLaunchAI, ghostText, setGhostText, corrections = [], onImageDrop, fileId = '' }, ref) => {
+const Editor = forwardRef(({ value, onChange, onDraftChange, onDocumentShortcut, paged = false, onViewportScroll, onViewportBoundary, onCursorStats, settings, submissionLayout = null, onInsertRuby, onInsertLink, onSearchRequested, onLaunchAI, ghostText, setGhostText, corrections = [], onImageDrop, fileId = '' }, ref) => {
   const textareaRef = useRef(null);
+  const editorViewport = useRef(null);
+  const viewportIntent = useRef(null);
+  const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
+
+  useLayoutEffect(() => {
+    if (!paged || !editorViewport.current) return;
+    const viewport = editorViewport.current;
+    const measure = () => {
+      const width = viewport.clientWidth;
+      const height = viewport.clientHeight;
+      if (width && height) {
+        setViewportSize(previous => previous.width === width && previous.height === height ? previous : { width, height });
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [paged]);
   const [editorContextMenu, setEditorContextMenu] = React.useState(null);
 
   // ★ IME（日本語入力）変換中フラグ
   // composition 中は React の state 更新をスキップし、IME バッファを破壊しない
   const isComposingRef = useRef(false);
-  const compositionTextRef = useRef(null); // composition 開始前のテキストを保持
+  const compositionTextRef = useRef(null);
+  const compositionDisplayRef = useRef(null); // composition 開始前のテキストを保持
 
   // ★ パフォーマンス根治: ローカルテキスト状態
   // Lazy initialization to avoid expensive parsing on every render
@@ -184,6 +211,16 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       debouncedDocTimerRef.current = null;
     }, 800);
   }, []);
+
+  const notifyTextChange = useCallback(newValue => {
+    const position = textareaRef.current?.selectionStart;
+    onDraftChange?.(newValue, paged && position != null ? sourceOffsetForDisplay(newValue, position) : position);
+    clearTimeout(appNotifyTimerRef.current);
+    appNotifyTimerRef.current = setTimeout(() => {
+      appNotifyTimerRef.current = null;
+      onChange(newValue);
+    }, 500);
+  }, [onChange, onDraftChange, paged]);
 
   // ★ applyText: 外部からのテキスト差し替え窓口（DOM 直接操作）
   //    呼び出し元の責任: onChange は applyText の外で明示的に呼ぶこと
@@ -302,20 +339,25 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       textareaRef.current.setSelectionRange(0, 0);
     }
 
-    if (appNotifyTimerRef.current) clearTimeout(appNotifyTimerRef.current);
+    clearTimeout(appNotifyTimerRef.current);
+    appNotifyTimerRef.current = null;
     if (debouncedDocTimerRef.current) clearTimeout(debouncedDocTimerRef.current);
     nextCursorPos.current = null;
 
-    // ② 重いパース処理は非同期で実行
-    const parseTimer = setTimeout(() => {
+    // A page is small enough to size before navigation uses its scroll bounds.
+    const parse = () => {
       const t0 = perfNow();
       const newDoc = textToDocument(value);
       localDocumentRef.current = newDoc;
       setDebouncedDocument(newDoc);
       initHistory(value);
       perfMeasure('Editor.fileId.asyncParse', t0, { length: value.length });
-    }, 0);
-
+    };
+    if (paged) {
+      parse();
+      return;
+    }
+    const parseTimer = setTimeout(parse, 0);
     return () => clearTimeout(parseTimer);
   }, [fileId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -371,7 +413,8 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
   // cleanup on unmount
   useEffect(() => {
     return () => {
-      if (appNotifyTimerRef.current) clearTimeout(appNotifyTimerRef.current);
+      clearTimeout(appNotifyTimerRef.current);
+    appNotifyTimerRef.current = null;
     };
   }, []);
 
@@ -383,6 +426,11 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
   useEffect(() => {
     positionsReqIdRef.current += 1;
     lineCountReqIdRef.current += 1;
+    paraPosReqIdRef.current.clear();
+    paraRecvBufferRef.current = [];
+    paraPosCacheRef.current = new Map();
+    setParaPosCache(paraPosCacheRef.current);
+    composedSegCacheRef.current = { map: new Map(), maxPerLine: 0 };
     setCharPositionsCache({ positions: [], charArray: [], utf16ToCharIdx: new Map() });
     // setDebouncedValue(value) -> debouncedDocument 側で処理されるため削除
   }, [fileId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -401,12 +449,12 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       timers.add(timer);
     };
     const container = textareaRef.current?.closest('.editor-container');
-    if (!container) return;
+    if (!container || (paged && viewportIntent.current?.fileId === fileId)) return;
     if (settings.isVertical) {
       let attempts = 0;
       const tryScroll = () => {
         if (container.scrollWidth > container.clientWidth) {
-          container.scrollLeft = container.scrollWidth;
+          scrollViewport(container, true, 0);
         } else if (attempts < 10) {
           attempts++;
           schedule(tryScroll);
@@ -418,7 +466,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       container.scrollLeft = 0;
     }
     return () => { cancelInitialScroll(); initialScrollTimerRef.current = null; };
-  }, [fileId, settings.isVertical]);
+  }, [fileId, paged, settings.isVertical]);
 
 
   // Array.from は大規模文字列で極めて重い（GC負荷が高い）ため、
@@ -459,38 +507,46 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
   // --- 1a. ベース寸法（設定のみ依存、valueに依存しない） ---
   const baseMetrics = useMemo(() => {
     const requestedFontSize = parseInt(settings.fontSize) || 18;
+    const PADDING = 10;
+    const inlineSize = settings.isVertical ? viewportSize.height : viewportSize.width;
+    const availableSize = inlineSize - PADDING * 2 - 2;
     const isManuscript = settings.paperStyle === 'grid';
     const isSubmissionEditor = Boolean(isManuscript && settings.isVertical && submissionLayout);
     const submissionMetrics = isSubmissionEditor
       ? calculateSubmissionEditorMetrics({
           viewportHeight: window.innerHeight,
+          availableHeight: paged && inlineSize ? availableSize : undefined,
           requestedFontSize,
           charsPerLine: submissionLayout.charsPerLine,
           linesPerPage: submissionLayout.linesPerPage,
         })
       : null;
-    const fontSize = submissionMetrics?.fontSize ?? requestedFontSize;
+    let fontSize = submissionMetrics?.fontSize ?? requestedFontSize;
     const lineHeightRatio = isManuscript
       ? (settings.lineHeight || 1.65)
       : (settings.charSpacing || 1.4);
-    const cell = submissionMetrics?.cell ?? Math.floor(fontSize * lineHeightRatio);
-    const PADDING = 10;
+    let cell = submissionMetrics?.cell ?? Math.floor(fontSize * lineHeightRatio);
+    const configuredChars = Number(settings.charsPerLine);
+    if (!submissionMetrics && paged && inlineSize && configuredChars > 0) {
+      cell = Math.max(1, Math.min(cell, Math.floor(availableSize / configuredChars)));
+      fontSize = Math.min(fontSize, Math.max(1, Math.floor(cell / lineHeightRatio)));
+    }
 
     let maxPerLine;
     if (settings.isVertical) {
-      const winH = window.innerHeight;
-      const availableH = winH - (PADDING * 2) - 28 - 40;
+      const height = paged && viewportSize.height ? viewportSize.height - 2 : window.innerHeight - 28 - 40;
+      const availableH = height - PADDING * 2;
       maxPerLine = submissionLayout?.charsPerLine || settings.charsPerLine || Math.floor(availableH / cell);
-      if (maxPerLine < 5) maxPerLine = 20;
+      if (maxPerLine < 5) maxPerLine = paged ? Math.max(1, maxPerLine) : 20;
     } else {
-      const winW = window.innerWidth;
-      const availableW = winW - 320 - (PADDING * 2);
+      const width = paged && viewportSize.width ? viewportSize.width - 2 : window.innerWidth - 320;
+      const availableW = width - PADDING * 2;
       maxPerLine = settings.charsPerLine || Math.floor(availableW / cell);
-      if (maxPerLine < 5) maxPerLine = 20;
+      if (maxPerLine < 5) maxPerLine = paged ? Math.max(1, maxPerLine) : 20;
     }
 
     return { fontSize, cell, maxPerLine, padding: PADDING, letterSpacing: cell - fontSize };
-  }, [settings.fontSize, settings.lineHeight, settings.isVertical, settings.charsPerLine, settings.paperStyle, settings.charSpacing, submissionLayout]);
+  }, [settings.fontSize, settings.lineHeight, settings.isVertical, settings.charsPerLine, settings.paperStyle, settings.charSpacing, submissionLayout, paged, viewportSize]);
 
   // --- 共有 Web Worker（lineCount / positions を1つのWorkerで処理） ---
   const workerRef = useRef(null);
@@ -549,23 +605,12 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     });
   }, []);
 
-  const debouncedLineCount = useMemo(() => {
-    if (!debouncedDocument || debouncedDocument.length === 0) return 10;
-    // 大規模テキスト: paraPosCache を作らないが、幅の不足で右側が空白化するのを防ぐため、
-    // 軽量な computeTotalLines ループで正確な行数を計算する（JS上で非常に高速）。
-    if (isMassiveText) {
-      const exactLines = computeTotalLines(localTextRef.current, baseMetrics.maxPerLine);
-      return Math.max(exactLines, 10);
-    }
-    const cached = [...paraPosCache.values()];
-    if (cached.length === 0) {
-      // キャッシュが空の場合も、正確な行数を取得して幅を合わせる
-      const exactLines = computeTotalLines(localTextRef.current, baseMetrics.maxPerLine);
-      return Math.max(exactLines, 10);
-    }
-    const total = cached.reduce((sum, p) => sum + (p.totalLines || 1), 0);
-    return Math.max(total, 10);
-  }, [debouncedDocument, paraPosCache, baseMetrics.maxPerLine, isMassiveText]);
+  // The layout must use all of the current text. The worker's position
+  // cache arrives in batches and may temporarily be incomplete.
+  const debouncedLineCount = useMemo(
+    () => Math.max(10, computeTotalLines(debouncedText.replace(/\r\n?/g, '\n'), baseMetrics.maxPerLine)),
+    [debouncedText, baseMetrics.maxPerLine],
+  );
 
   const [charPositionsCache, setCharPositionsCache] = useState(
     () => ({ positions: [], charArray: [], utf16ToCharIdx: new Map() })
@@ -596,12 +641,12 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
           perfMeasure('Editor.worker.onmessage.para_positions.stale', t0, { id, paraId, latestId });
           return;
         }
-        const { positions, charArray, utf16ToCharIdxEntries, totalLines } = e.data;
+        const { positions, charArray, utf16ToCharIdxEntries, totalLines, text, maxPerLine } = e.data;
         const utf16ToCharIdx = new Map(utf16ToCharIdxEntries);
         // rAF バッチングでまとめて 1 回の setState に集約
         paraRecvBufferRef.current.push({
           paraId,
-          value: { positions, charArray, utf16ToCharIdx, totalLines },
+          value: { positions, charArray, utf16ToCharIdx, totalLines, text, maxPerLine },
         });
         if (paraRecvRafRef.current === 0) {
           paraRecvRafRef.current = requestAnimationFrame(flushParaRecvBuffer);
@@ -652,9 +697,12 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       setParaPosCache(new Map());
       return;
     }
-    if (!workerRef.current) return;
+    if (!workerRef.current || isMassiveText) return;
 
-    const uncached = doc.filter(p => !paraPosCacheRef.current.has(p.id));
+    const uncached = doc.filter(para => {
+      const cached = paraPosCacheRef.current.get(para.id);
+      return cached?.text !== para.text || cached.maxPerLine !== baseMetrics.maxPerLine;
+    });
     if (uncached.length === 0) return;
 
     // ★ lineOffset は Worker に渡さない。
@@ -699,7 +747,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     }, 50);
 
     return () => clearInterval(timer);
-  }, [baseMetrics.maxPerLine, debouncedDocument]);
+  }, [baseMetrics.maxPerLine, debouncedDocument, isMassiveText]);
 
   // charPositionsCache 合成（cacheComposeTick または debouncedDocument が変わるたびに実行）
   useEffect(() => {
@@ -736,7 +784,10 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
         const para = doc[paraIdx];
         aliveIds.add(para.id);
         const cached = cache.get(para.id);
-        if (!cached) continue;
+        if (cached?.text !== para.text || cached.maxPerLine !== maxPerLine) {
+          segMap.delete(para.id);
+          continue;
+        }
         const existing = segMap.get(para.id);
         if (existing && existing.source === cached) continue;
 
@@ -786,13 +837,13 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
           }
           lineOffset += totalLines;
         } else {
-          // 暫定表示
+          // Worker の応答を待つ間も、本文と同じ折り返しで着色する。
           const chars = [...para.text];
+          const { positions, totalLines } = computeCharPositions(chars, maxPerLine);
           for (let i = 0; i < chars.length; i++) {
             const ch = chars[i];
-            const approxLine = lineOffset + Math.floor(i / maxPerLine);
-            const approxPos = i % maxPerLine;
-            allPositions.push({ line: approxLine, pos: approxPos });
+            const p = positions[i];
+            allPositions.push(p == null ? null : { line: lineOffset + p.line, pos: p.pos });
             allCharArray.push(ch);
             const utf16Len = ch.codePointAt(0) > 0xFFFF ? 2 : 1;
             const charIdx = allCharArray.length - 1;
@@ -800,7 +851,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
             if (utf16Len === 2) utf16ToCharIdx.set(utf16Offset + 1, charIdx);
             utf16Offset += utf16Len;
           }
-          lineOffset += Math.ceil(para.text.length / maxPerLine) || 1;
+          lineOffset += totalLines;
         }
 
         if (paraIdx < doc.length - 1) {
@@ -843,6 +894,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     }
     const { cell } = baseMetrics;
     const { positions, utf16ToCharIdx } = charPositionsCache;
+    if (!positions.length) return [];
     const isVert = settings.isVertical;
  
     const patterns = [
@@ -926,55 +978,58 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     }
  
     const { charArray, positions, utf16ToCharIdx } = charPositionsCache;
+    if (!positions.length) return [];
     const { cell } = baseMetrics;
     const isVert = settings.isVertical;
  
     const list = [];
  
     corrections.forEach(corr => {
-      if (!corr.original) return;
-      let searchIndex = 0;
-      let index = debouncedText.indexOf(corr.original, searchIndex);
- 
-      while (index !== -1) {
-        const len = splitString(corr.original).length;
-        // ★ splitString(preStr) は index 文字分の Array.from → utf16ToCharIdx でゼロコスト化
-        const startCharIdx = utf16ToCharIdx.get(index) ?? countCodePoints(debouncedText.slice(0, index));
- 
-        for (let i = 0; i < len; i++) {
-          const p = positions[startCharIdx + i];
-          if (p) {
-            const x = isVert ? -p.line * cell : (p.pos * cell);
-            const y = isVert ? (p.pos * cell) : (p.line * cell);
-            list.push({
-              corrId: corr.id, matchIndex: index, charOffset: i,
-              x, y,
-              char: charArray[startCharIdx + i],
-              color: 'red'
-            });
-          }
-        }
-        break;
+      if (!corr.original || corr.ruleId === 'tomarigi/homonym-reference') return;
+      const index = paged ? corr.start : debouncedText.indexOf(corr.original);
+      if (!Number.isInteger(index) || index < 0 ||
+          debouncedText.slice(index, index + corr.original.length) !== corr.original) return;
+      const len = splitString(corr.original).length;
+      const startCharIdx = utf16ToCharIdx.get(index) ?? countCodePoints(debouncedText.slice(0, index));
+      for (let i = 0; i < len; i++) {
+        const p = positions[startCharIdx + i];
+        if (!p) continue;
+        list.push({
+          corrId: corr.id, matchIndex: index, charOffset: i,
+          x: isVert ? -p.line * cell : p.pos * cell,
+          y: isVert ? p.pos * cell : p.line * cell,
+          char: charArray[startCharIdx + i],
+          color: 'red'
+        });
       }
     });
- 
+
     perfMeasure('Editor.correctionHighlights', t0, { count: list.length });
     return list;
-  }, [debouncedText, corrections, charPositionsCache, baseMetrics, settings.isVertical]);
+  }, [debouncedText, corrections, charPositionsCache, baseMetrics, settings.isVertical, paged]);
 
 
 
   // --- 3. 約物フィルター (縦書き時のみ — メモ化でローカルテキストベース) ---
 
+  const readChangedInput = useCallback((raw, position) => {
+    if (!paged) return fromEditorDisplay(raw, settings.isVertical, settings.showWhitespace);
+    const before = localTextRef.current;
+    const displayed = compositionDisplayRef.current
+      ?? toEditorDisplay(before, settings.isVertical, settings.showWhitespace).replace(/\r\n?/g, '\n');
+    return editDisplayedText(before, displayed, raw, position);
+  }, [paged, settings.isVertical, settings.showWhitespace]);
+
   const handleChange = useCallback((e) => {
     const ta = e.target;
     const raw = ta.value;
-    const restored = fromEditorDisplay(raw, settings.isVertical, settings.showWhitespace);
     const cursorPos = ta.selectionStart;
+    const restored = readChangedInput(raw, cursorPos);
+    if (isComposingRef.current && paged) compositionDisplayRef.current = raw;
     // IME変換中に textarea.value を差し替えると未確定バッファが壊れ、
     // 変換候補の確定で全角スペースが混入する。
-    if (settings.showWhitespace && !isComposingRef.current) {
-      const displayed = toEditorDisplay(restored, settings.isVertical, true);
+    if ((settings.showWhitespace || paged) && !isComposingRef.current) {
+      const displayed = toEditorDisplay(restored, settings.isVertical, settings.showWhitespace).replace(/\r\n?/g, '\n');
       // 通常入力では値は同じ。DOM再代入は縦書きレイアウトを揺らすため行わない。
       if (ta.value !== displayed) {
         ta.value = displayed;
@@ -994,25 +1049,26 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       if (currentCursorRef) currentCursorRef.current = cursorPos;
     }
 
-    if (appNotifyTimerRef.current) clearTimeout(appNotifyTimerRef.current);
-    appNotifyTimerRef.current = setTimeout(() => onChange(restored), 500);
+    if (!paged || !isComposingRef.current) notifyTextChange(restored);
 
     scheduleDebouncedDocumentUpdate(newDoc);
-  }, [settings.isVertical, settings.showWhitespace, pushHistory, currentCursorRef, onChange, scheduleDebouncedDocumentUpdate]);
+  }, [paged, readChangedInput, settings.isVertical, settings.showWhitespace, pushHistory, currentCursorRef, notifyTextChange, scheduleDebouncedDocumentUpdate]);
 
-  const handleCompositionStart = useCallback(() => {
+  const handleCompositionStart = useCallback((event) => {
     isComposingRef.current = true;
     compositionTextRef.current = localTextRef.current;
+    compositionDisplayRef.current = event.target.value;
   }, []);
 
   const handleCompositionEnd = useCallback((e) => {
     const ta = e.target;
     const raw = ta.value;
-    const restored = fromEditorDisplay(raw, settings.isVertical, settings.showWhitespace);
     const cursorPos = ta.selectionStart;
+    const restored = readChangedInput(raw, cursorPos);
+    compositionDisplayRef.current = null;
 
-    if (settings.showWhitespace) {
-      const displayed = toEditorDisplay(restored, settings.isVertical, true);
+    if (settings.showWhitespace || paged) {
+      const displayed = toEditorDisplay(restored, settings.isVertical, settings.showWhitespace).replace(/\r\n?/g, '\n');
       if (ta.value !== displayed) {
         ta.value = displayed;
         ta.setSelectionRange(cursorPos, cursorPos);
@@ -1031,22 +1087,25 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     pushHistory(beforeComposition, restored, cursorPos);
     if (currentCursorRef) currentCursorRef.current = cursorPos;
 
-    if (appNotifyTimerRef.current) clearTimeout(appNotifyTimerRef.current);
-    appNotifyTimerRef.current = setTimeout(() => onChange(restored), 500);
+    notifyTextChange(restored);
 
     scheduleDebouncedDocumentUpdate(newDoc);
     compositionTextRef.current = null;
-  }, [settings.isVertical, pushHistory, currentCursorRef, onChange, scheduleDebouncedDocumentUpdate]);
+  }, [paged, readChangedInput, settings.isVertical, settings.showWhitespace, pushHistory, currentCursorRef, notifyTextChange, scheduleDebouncedDocumentUpdate]);
 
   const handleCopy = useCallback((e) => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     const selected = textarea.value.substring(textarea.selectionStart, textarea.selectionEnd);
     if (selected) {
-      const original = fromEditorDisplay(selected, settings.isVertical, settings.showWhitespace);
+      const source = localTextRef.current;
+      const original = paged ? source.slice(
+        sourceOffsetForDisplay(source, textarea.selectionStart),
+        sourceOffsetForDisplay(source, textarea.selectionEnd),
+      ) : fromEditorDisplay(selected, settings.isVertical, settings.showWhitespace);
       // クリップボード履歴に追加
       addToClipboard(original);
-      if (settings.isVertical) {
+      if (settings.isVertical || paged) {
         // clipboardData が使える場合は同期APIで書き込む
         if (e.clipboardData) {
           try {
@@ -1064,17 +1123,21 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
         }
       }
     }
-  }, [settings.isVertical, addToClipboard]);
+  }, [paged, settings.isVertical, settings.showWhitespace, addToClipboard]);
 
   const handleCut = useCallback((e) => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     const selected = textarea.value.substring(textarea.selectionStart, textarea.selectionEnd);
     if (selected) {
-      const original = fromEditorDisplay(selected, settings.isVertical, settings.showWhitespace);
+      const source = localTextRef.current;
+      const original = paged ? source.slice(
+        sourceOffsetForDisplay(source, textarea.selectionStart),
+        sourceOffsetForDisplay(source, textarea.selectionEnd),
+      ) : fromEditorDisplay(selected, settings.isVertical, settings.showWhitespace);
       // クリップボード履歴に追加
       addToClipboard(original);
-      if (settings.isVertical) {
+      if (settings.isVertical || paged) {
         e.clipboardData.setData('text/plain', original);
         e.preventDefault();
         const cursorPos = textarea.selectionStart;
@@ -1083,42 +1146,63 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       const newValue = fromEditorDisplay(before + after, true, settings.showWhitespace);
         pushHistory(localTextRef.current, newValue, cursorPos);
         applyText(newValue, cursorPos);
-        appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+        notifyTextChange(newValue);
       }
     }
-  }, [applyText, settings.isVertical, addToClipboard, pushHistory, onChange]);
+  }, [paged, applyText, settings.isVertical, settings.showWhitespace, addToClipboard, pushHistory, notifyTextChange]);
 
   // --- 4. ハンドラ ---
   const handleCursor = () => {
     if (onCursorStats && textareaRef.current) {
+      const start = textareaRef.current.selectionStart;
+      const end = textareaRef.current.selectionEnd;
       onCursorStats({
-        start: textareaRef.current.selectionStart,
-        end: textareaRef.current.selectionEnd,
+        start: paged ? sourceOffsetForDisplay(localTextRef.current, start) : start,
+        end: paged ? sourceOffsetForDisplay(localTextRef.current, end) : end,
         total: localTextRef.current.length
       });
     }
   };
 
-  const handleWheel = useCallback((e) => {
-    if (!settings.isVertical) return;
-    // Only convert vertical wheel → horizontal scroll
-    // Let deltaX pass through to native browser scrolling
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      const container = textareaRef.current?.closest('.editor-container');
-      if (container) {
-        container.scrollLeft -= e.deltaY;
-        e.preventDefault();
+  const getScroller = useCallback(() => (
+    settings.paperStyle === 'clean' && !settings.isVertical ? textareaRef.current : editorViewport.current
+  ), [settings.isVertical, settings.paperStyle]);
+
+  const reportViewport = useCallback(() => {
+    // The document bar keeps the requested character while its viewport settles.
+    if (viewportIntent.current?.fileId === fileId) return;
+    const scroller = getScroller();
+    if (onViewportScroll && scroller) onViewportScroll(readViewport(scroller, settings.isVertical));
+  }, [fileId, getScroller, onViewportScroll, settings.isVertical]);
+
+  const handleWheel = useCallback((event) => {
+    const scroller = getScroller();
+    if (!scroller) return;
+    viewportIntent.current = null;
+    const vertical = settings.isVertical;
+    const usingVerticalWheel = Math.abs(event.deltaY) > Math.abs(event.deltaX);
+    const delta = vertical && !usingVerticalWheel ? -event.deltaX : event.deltaY;
+    if (paged && delta && onViewportBoundary) {
+      const { progress, distance } = readViewport(scroller, vertical);
+      const atBoundary = distance === 0 || (delta > 0 ? (1 - progress) * distance <= 1 : progress * distance <= 1);
+      if (atBoundary && onViewportBoundary(Math.sign(delta))) {
+        event.preventDefault();
+        return;
       }
     }
-  }, [settings.isVertical]);
+    if (vertical && usingVerticalWheel) {
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientWidth : 1;
+      scroller.scrollLeft -= event.deltaY * unit;
+      event.preventDefault();
+    }
+  }, [getScroller, settings.isVertical, paged, onViewportBoundary]);
 
   useEffect(() => {
-    const el = textareaRef.current;
-    if (el && settings.isVertical) {
-      el.addEventListener('wheel', handleWheel, { passive: false });
-      return () => el.removeEventListener('wheel', handleWheel);
-    }
-  }, [settings.isVertical, handleWheel]);
+    const viewport = editorViewport.current;
+    if (!viewport || (!settings.isVertical && !paged)) return;
+    viewport.addEventListener('wheel', handleWheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', handleWheel);
+  }, [settings.isVertical, paged, handleWheel]);
 
   // ★ コンテナにスクロールバーを強制表示（縦書き・横書き両対応）
   useEffect(() => {
@@ -1225,7 +1309,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
         container.scrollLeft = Math.max(min, Math.min(0, target));
       } else {
         const offsetFromTop = markerRect.top - mirrorRect.top;
-        container.scrollTop = Math.max(0, offsetFromTop - container.clientHeight / 2);
+        ta.scrollTop = Math.max(0, offsetFromTop - ta.clientHeight / 2);
       }
       mirror.remove();
       return;
@@ -1240,12 +1324,11 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       return;
     }
 
-    const text = toEditorDisplay(currentText, settings.isVertical, settings.showWhitespace);
-
+    const prefix = currentText.slice(0, charIndex).replace(/\r\n?/g, '\n');
     let line = 0;
     let pos = 0;
-    for (let i = 0; i < charIndex && i < text.length; i++) {
-      if (text[i] === '\n') {
+    for (const char of prefix) {
+      if (char === '\n') {
         line++;
         pos = 0;
       } else {
@@ -1272,10 +1355,48 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     }
   }, [settings.isVertical, settings.paperStyle, baseMetrics]);
 
+  function insertIntoPage(callback) {
+    const textarea = textareaRef.current;
+    if (!textarea || isComposingRef.current) return;
+    const original = localTextRef.current;
+    const start = sourceOffsetForDisplay(original, textarea.selectionStart);
+    const end = sourceOffsetForDisplay(original, textarea.selectionEnd);
+    const { text, cursor } = callback(original.slice(start, end));
+    const next = original.slice(0, start) + text + original.slice(end);
+    const visibleCursor = next.slice(0, start + cursor).replace(/\r\n/g, '\n').length;
+    pushHistory(original, next, textarea.selectionStart);
+    applyText(next, visibleCursor);
+    notifyTextChange(next);
+  }
+
+  const applyDocumentViewport = useCallback(({ progress, offset }) => {
+    const scroller = getScroller();
+    if (!scroller) return;
+    if (offset == null || progress === 0 || progress === 1) {
+      scrollViewport(scroller, settings.isVertical, progress);
+    } else {
+      scrollToCaretPosition(offset);
+    }
+  }, [getScroller, scrollToCaretPosition, settings.isVertical]);
+
   useImperativeHandle(ref, () => ({
     focus: () => textareaRef.current?.focus(),
+    scrollDocumentRange: viewport => {
+      initialScrollTimerRef.current?.();
+      viewportIntent.current = { fileId, ...viewport };
+      applyDocumentViewport(viewport);
+    },
     textarea: textareaRef.current,
     textareaRef,
+    flushPendingDraft: () => {
+      if (isComposingRef.current) return false;
+      if (appNotifyTimerRef.current) {
+        clearTimeout(appNotifyTimerRef.current);
+        appNotifyTimerRef.current = null;
+        onChange(localTextRef.current);
+      }
+      return true;
+    },
     // Undo/Redo
     undo,
     redo,
@@ -1284,6 +1405,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     // ★ テキスト挿入（Todoパネル・AI補完・スニペット挿入など）
     //    文書モデル化に対応した差分更新方式
     insertText: (text) => {
+      if (paged) return insertIntoPage(() => ({ text, cursor: text.length }));
       const ta = textareaRef.current;
       if (!ta) return;
       const start = ta.selectionStart;
@@ -1293,9 +1415,10 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       const newCursor = start + splitString(text).length;
       pushHistory(localTextRef.current, newValue, newCursor);
       applyText(newValue, newCursor);
-      appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+      notifyTextChange(newValue);
     },
     pasteFromHistory: (text) => {
+      if (paged) return insertIntoPage(() => ({ text, cursor: text.length }));
       const ta = textareaRef.current;
       if (!ta) return;
       const start = ta.selectionStart;
@@ -1306,9 +1429,29 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       const newCursor = start + text.length;
       pushHistory(localTextRef.current, newValue, newCursor);
       applyText(newValue, newCursor);
-      appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+      notifyTextChange(newValue);
+    },
+    insertLink: () => {
+      if (paged) return insertIntoPage(selected => ({
+        text: `[[${selected}]]`, cursor: selected ? selected.length + 4 : 2,
+      }));
+      const ta = textareaRef.current;
+      if (!ta || isComposingRef.current) return;
+      const display = ta.value;
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const link = `[[${display.slice(start, end)}]]`;
+      const before = localTextRef.current;
+      const after = fromEditorDisplay(display.slice(0, start) + link + display.slice(end), settings.isVertical, settings.showWhitespace);
+      const nextCursor = start + (start === end ? 2 : link.length);
+      pushHistory(before, after, start, { separate: true });
+      applyText(after, nextCursor);
+      notifyTextChange(after);
     },
     insertRuby: () => {
+      if (paged) return insertIntoPage(selected => ({
+        text: `${selected}《》`, cursor: selected.length + 1,
+      }));
       const ta = textareaRef.current;
       if (!ta) return;
       const start = ta.selectionStart;
@@ -1323,7 +1466,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       const newCursor = start + (selectedText ? selectedText.length + 1 : 1);
       pushHistory(localTextRef.current, newValue, newCursor);
       applyText(newValue, newCursor);
-      appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+      notifyTextChange(newValue);
       // useLayoutEffect だけでは縦書き時に復元されないことがあるため、明示的にフォーカス
       setTimeout(() => {
         const pos = start + (selectedText ? selectedText.length + 1 : 1);
@@ -1342,9 +1485,12 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     jumpToPosition: (start, end) => {
       const ta = textareaRef.current;
       if (!ta) return;
+      initialScrollTimerRef.current?.();
+      viewportIntent.current = null;
+      const toDisplayOffset = offset => localTextRef.current.slice(0, offset).replace(/\r\n/g, '\n').length;
       const selEnd = end != null ? end : start;
       ta.focus({ preventScroll: true });
-      ta.setSelectionRange(start, selEnd);
+      ta.setSelectionRange(toDisplayOffset(start), toDisplayOffset(selEnd));
       requestAnimationFrame(() => scrollToCaretPosition(start));
     },
     // ★ jumpToIndex: 検索結果ジャンプ（jumpToPositionの別名）
@@ -1399,10 +1545,10 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     const verticalPadding = 80;
     return cleanVerticalContentWidth(debouncedText, {
       fontSize,
-      contentHeight: Math.max(fontSize, window.innerHeight - verticalChrome - verticalPadding),
+      contentHeight: Math.max(fontSize, (paged && viewportSize.height ? viewportSize.height : window.innerHeight - verticalChrome) - verticalPadding),
       horizontalPadding: 64,
     });
-  }, [isCleanMode, settings.isVertical, settings.fontSize, debouncedText]);
+  }, [isCleanMode, settings.isVertical, settings.fontSize, debouncedText, paged, viewportSize]);
 
   const [measuredCleanWidth, setMeasuredCleanWidth] = useState(null);
   useLayoutEffect(() => {
@@ -1422,7 +1568,16 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
       appendTarget: document.body,
     });
     setMeasuredCleanWidth(measured);
-  }, [isCleanMode, settings.isVertical, settings.fontSize, settings.fontFamily, debouncedText, fileId]);
+  }, [isCleanMode, settings.isVertical, settings.fontSize, settings.fontFamily, debouncedText, fileId, viewportSize]);
+
+  // Keep a requested reading position when this page is laid out again
+  // after a resize or a paper style change.
+  useLayoutEffect(() => {
+    const intent = viewportIntent.current;
+    if (paged && intent?.fileId === fileId) {
+      applyDocumentViewport(intent);
+    }
+  }, [paged, fileId, applyDocumentViewport, metrics, viewportSize, measuredCleanWidth]);
 
   // ★ textarea の style オブジェクトをメモ化（キー入力ごとの新規オブジェクト生成を回避）
   const textareaStyle = useMemo(() => isCleanMode ? {
@@ -1452,7 +1607,6 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
     '--cell': `${metrics.cell}px`,
     '--grid-w': `${metrics.gridW}px`,
     '--grid-h': `${metrics.gridH}px`,
-    '--ls-half': `${Math.round(metrics.letterSpacing / 2)}px`,
     '--submission-page-span': `${metrics.cell * (submissionLayout?.linesPerPage || settings.linesPerPage || 30)}px`,
     width: settings.isVertical
       ? `${metrics.gridW + (metrics.padding * 2) + metrics.cell + 2}px`
@@ -1523,13 +1677,13 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
         const newCursor = pos + insertion.length;
         pushHistory(currentText, newValue, pos);
         applyText(newValue, newCursor);
-        appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+        notifyTextChange(newValue);
       }
     }
-  }, [applyText, pushHistory, onImageDrop, onChange]);
+  }, [applyText, pushHistory, onImageDrop, notifyTextChange]);
 
   return (
-    <div lang="ja" className={`editor-container ${settings.isVertical ? 'vertical' : 'horizontal'} ${paperClass} ${isSubmissionEditor ? 'submission-editor' : ''}`}>
+    <div ref={editorViewport} onScroll={paged ? reportViewport : undefined} lang="ja" className={`editor-container ${settings.isVertical ? 'vertical' : 'horizontal'} ${paperClass} ${isSubmissionEditor ? 'submission-editor' : ''}`}>
       {/* Underlay: skip in clean mode (proportional fonts can't align character-by-character) */}
       {/* Underlay: skip in massive text mode（座標キャッシュを作らないため） */}
       {!isCleanMode && !isMassiveText && (
@@ -1596,6 +1750,8 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
         onDragOver={handleDragOver}
         onDrop={handleDrop}
         onKeyDown={(e) => {
+          viewportIntent.current = null;
+          if (onDocumentShortcut?.(e)) return;
           if (ghostText) {
             if (e.key === 'Tab') {
               e.preventDefault();
@@ -1607,7 +1763,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
               const newCursor = start + ghostText.length;
               pushHistory(localTextRef.current, newValue, newCursor);
               applyText(newValue, newCursor);
-              appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+              notifyTextChange(newValue);
               setGhostText('');
               return;
             }
@@ -1633,8 +1789,12 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
           }
           undoKeyDown(e);
         }}
-        onScroll={handleCursor}
+        onScroll={() => {
+          handleCursor();
+          if (paged && isCleanMode && !settings.isVertical) reportViewport();
+        }}
         onSelect={handleCursor}
+        onPointerDown={() => { viewportIntent.current = null; }}
         onClick={handleCursor}
         onKeyUp={(e) => {
           handleCursor(e);
@@ -1671,14 +1831,14 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
             if (onInsertLink) onInsertLink();
             setEditorContextMenu(null);
           }}>
-            🔗 リンク挿入
+            <UiIcon name="link" /> リンク挿入
           </div>
           {editorContextMenu.hasSelection && (
             <>
               <div style={{ height: '1px', background: 'var(--border-color, #eee)', margin: '4px 0' }}></div>
               {/* Text formatting submenu */}
               <div className="context-menu-item has-submenu" style={{ position: 'relative', overflow: 'visible' }}>
-                ✨ 文字整形 ▸
+                <UiIcon name="sparkles" /> 文字整形 ▸
                 <div className="format-submenu context-menu" style={{
                   display: 'none',
                   position: 'absolute',
@@ -1704,7 +1864,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
                     const newCursor = start + cleaned.length;
                     pushHistory(localTextRef.current, newValue, start);
                     applyText(newValue, newCursor);
-                    appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+                    notifyTextChange(newValue);
                     setEditorContextMenu(null);
                   }}>
                     ルビを削除
@@ -1721,7 +1881,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
                     const newCursor = start + converted.length;
                     pushHistory(localTextRef.current, newValue, start);
                     applyText(newValue, newCursor);
-                    appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+                    notifyTextChange(newValue);
                     setEditorContextMenu(null);
                   }}>
                     半角を全角に
@@ -1738,7 +1898,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
                     const newCursor = start + compressed.length;
                     pushHistory(localTextRef.current, newValue, start);
                     applyText(newValue, newCursor);
-                    appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+                    notifyTextChange(newValue);
                     setEditorContextMenu(null);
                   }}>
                     空行を整理
@@ -1760,11 +1920,11 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
                   const newValue = fromEditorDisplay(before + after, settings.isVertical, settings.showWhitespace);
                   pushHistory(localTextRef.current, newValue, cursorPos);
                   applyText(newValue, cursorPos);
-                  appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+                  notifyTextChange(newValue);
                 }
                 setEditorContextMenu(null);
               }}>
-                ✂️ 切り取り
+                <UiIcon name="cut" /> 切り取り
               </div>
               <div className="context-menu-item" onClick={() => {
                 const ta = textareaRef.current;
@@ -1778,7 +1938,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
                 }
                 setEditorContextMenu(null);
               }}>
-                📋 コピー
+                <UiIcon name="clipboard" /> コピー
               </div>
             </>
           )}
@@ -1795,7 +1955,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
               const newCursor = start + text.length;
               pushHistory(localTextRef.current, newValue, start);
               applyText(newValue, newCursor);
-              appNotifyTimerRef.current = setTimeout(() => onChange(newValue), 500);
+              notifyTextChange(newValue);
               addToClipboard(text);
               requestAnimationFrame(() => {
                 ta.focus();
@@ -1805,7 +1965,7 @@ const Editor = forwardRef(({ value, onChange, onCursorStats, settings, submissio
             });
             setEditorContextMenu(null);
           }}>
-            📌 貼り付け
+            <UiIcon name="pin" /> 貼り付け
           </div>
         </div>,
         document.body

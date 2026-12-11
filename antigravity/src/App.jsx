@@ -1,10 +1,11 @@
+import UiIcon from './components/UiIcon';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { perfNow, perfMeasure } from './utils/perfProbe';
 import ReactDOM from 'react-dom';
 import Toolbar from './components/Toolbar';
 import PrizePanel from './components/PrizePanel';
 import CandidateBox from './components/CandidateBox';
-import Editor from './components/Editor';
+import ManuscriptEditor from './components/ManuscriptEditor';
 import Preview from './components/Preview';
 import { resolvePreviewMode } from './utils/previewMode';
 import { getChapterNavigation } from './utils/chapterNavigation';
@@ -515,14 +516,38 @@ function App() {
   }, [activeFileHandle, readerEditReturn, showToast]);
 
   const editorRef = React.useRef(null);
+  const editorFileId = activeFileHandle?.path || activeFileHandle?.handle || activeFileHandle?.name || String(activeFileHandle || 'default');
+  const flushDraft = useCallback(() => editorRef.current?.flushPendingDraft() !== false, []);
+  const saveBeforeSwitchRef = useRef(null);
+  const standalonePersistenceRef = useRef(null);
+  const prepareToLeaveFile = useCallback(async () => {
+    if (!flushDraft()) {
+      showToast('日本語入力を確定してから操作してください。');
+      return false;
+    }
+    if (!activeFileHandleRef.current) {
+      const persistence = standalonePersistenceRef.current;
+      if (isWindowMode || !persistence || textRef.current === persistence.savedStandaloneText.current
+        || (!textRef.current && persistence.savedStandaloneText.current == null)) return true;
+      const draft = textRef.current;
+      const saved = await persistence.commitStandaloneDraft(draft);
+      return saved && flushDraft() && textRef.current === draft;
+    }
+    if (textRef.current === lastSavedTextRef.current) return true;
+    const saved = await saveBeforeSwitchRef.current({ organize: false });
+    if (!saved) return false;
+    if (flushDraft() && textRef.current === lastSavedTextRef.current) return true;
+    showToast('保存中に編集されたため、切り替えを中止しました。');
+    return false;
+  }, [flushDraft, showToast, isWindowMode]);
   const fileInputRef = useRef(null);
   const [projectContextMenu, setProjectContextMenu] = useState(null); // { x, y }
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
 
   // --- Dependency Wrappers for Hooks ---
   // 循環依存および上部での useEffect による TDZ を回避するためのラッパー
-  let _handleOpenFile;
-  const handleOpenFile = useCallback((...args) => _handleOpenFile && _handleOpenFile(...args), []);
+  const openFileRef = useRef(null);
+  const handleOpenFile = useCallback((...args) => openFileRef.current?.(...args), []);
 
   // AI Connection (hook)
   const { aiModel, setAiModel, localModels, selectedLocalModel, setSelectedLocalModel, isLocalConnected, checkLocalConnection, handleLaunchAI } = useAIConnection({
@@ -704,6 +729,12 @@ function App() {
     : (activeFileHandle?.path || activeFileHandle?.handle || '');
 
   const handleExecuteReplacement = useCallback(async changes => {
+    if (managedWriteInProgressRef.current) throw new Error('一括置換を実行中です。');
+    if (!flushDraft() || changes.some(change => sameFileTarget(change.path, activeFileHandleRef.current)
+      && textRef.current !== lastSavedTextRef.current)) {
+      throw new Error('編集内容を保存してから一括置換してください。');
+    }
+    const sourceText = textRef.current;
     return executeReplacementTransaction({
       changes,
       activeFilePath,
@@ -715,7 +746,7 @@ function App() {
         ...options,
       }),
       syncActiveFile: async change => {
-        // onOpenFile は競合フラグを解除するため使わず、検証済み本文を直接基準化する。
+        if (!sameFileTarget(change.path, activeFileHandleRef.current) || !flushDraft() || textRef.current !== sourceText) return;
         textRef.current = change.after;
         debouncedTextRef.current = change.after;
         setText(change.after);
@@ -725,7 +756,7 @@ function App() {
         setLastSaved(new Date());
       },
     });
-  }, [activeFilePath, settings?.enableJournaling]);
+  }, [activeFilePath, flushDraft, settings?.enableJournaling]);
 
   // 検索スコープの自動計算（開いているファイルの .nexus 親フォルダを特定）
   useEffect(() => {
@@ -802,7 +833,11 @@ function App() {
 
   // --- Extracted Hooks ---
   useSettingsSync({ presets, isDarkMode, settings, isElectron });
-  useStatePersistence({ debouncedText, activeFileHandle, isProjectMode, isWindowMode, settings, projectHandle, setProjectHandle, setLastSaved });
+  const standalonePersistence = useStatePersistence({
+    text, textRef, flushDraft, setText, debouncedText, setDebouncedText, activeFileHandle,
+    activeFileHandleRef, isProjectMode, isWindowMode, settings, projectHandle, setProjectHandle, setLastSaved, showToast,
+  });
+  standalonePersistenceRef.current = standalonePersistence;
 
   const workTextData = useWorkText({
     activeFileHandle,
@@ -823,7 +858,6 @@ function App() {
     isElectron,
     isNative,
     isTauri,
-    setText,
     setSettings,
     setIsDarkMode,
     setProjectHandle,
@@ -905,6 +939,7 @@ function App() {
     requestConfirm,
     openInputModal,
     handleOpenFile,
+    prepareToLeaveFile,
     handlePopOutTab,
     editorRef,
     setActiveTab,
@@ -915,6 +950,9 @@ function App() {
 
   const fileOps = useFileOperations({
     text,
+    textRef,
+    flushDraft,
+    prepareToLeaveFile,
     setText,
     activeFileHandle,
     setActiveFileHandle,
@@ -963,7 +1001,8 @@ function App() {
   });
 
   // ラッパーの実体を更新
-  _handleOpenFile = fileOps.handleOpenFile;
+  openFileRef.current = fileOps.handleOpenFile;
+  saveBeforeSwitchRef.current = fileOps.handleSaveFile;
 
   const {
     handleSaveFile,
@@ -1124,13 +1163,9 @@ function App() {
 
 
   const handleTextChange = useCallback((newContent) => {
-    if (showMetadata) {
-      setText(newContent);
-    } else {
-      // latestMetadataRef.current は handleOpenFile 等で常に最新に同期されていることを前提とする。
-      const content = serializeNote(newContent, latestMetadataRef.current);
-      setText(content);
-    }
+    const content = showMetadata ? newContent : serializeNote(newContent, latestMetadataRef.current);
+    textRef.current = content;
+    setText(content);
   }, [showMetadata]);
 
   const handleConfirmKnowledge = useCallback(async (metadata) => {
@@ -1209,7 +1244,17 @@ function App() {
   useEffect(() => {
     if (isElectron && window.api?.onCloseRequested) {
       return window.api.onCloseRequested(async () => {
+        if (!flushDraft()) {
+          window.api.closeCancelled();
+          showToast('日本語入力を確定してから終了してください。');
+          return;
+        }
         const currentText = textRef.current;
+        if (!activeFileHandleRef.current && !isWindowMode) {
+          if (await prepareToLeaveFile()) window.api.closeReady();
+          else window.api.closeCancelled();
+          return;
+        }
         const isDirty = isProjectModeRef.current && currentText !== lastSavedTextRef.current;
         try {
           if (isDirty) {
@@ -1244,15 +1289,18 @@ function App() {
     // Browser/Tauri では beforeunload で警告する（非同期保存完了の保証はできない）。
     const handleBeforeUnload = (e) => {
       // Bug B 対策: 引数の text ではなく Ref の最新値を使う
-      const currentText = textRef.current;
-      if (isProjectModeRef.current && currentText !== lastSavedTextRef.current) {
+      const flushed = flushDraft();
+      const saved = activeFileHandleRef.current
+        ? lastSavedTextRef.current
+        : standalonePersistenceRef.current?.savedStandaloneText.current;
+      if (!flushed || textRef.current !== (saved ?? '')) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [flushDraft, showToast, isWindowMode, prepareToLeaveFile]);
 
   const handleContextMenu = (event) => {
     // Prevent default context menu
@@ -1358,7 +1406,7 @@ function App() {
                   onClick={() => setSidebarTab('manuscript')}
                   title="原稿管理"
                 >
-                  📖
+                  <UiIcon name="book" />
                 </div>
 
                 <div
@@ -1366,21 +1414,21 @@ function App() {
                   onClick={() => setSidebarTab('files')}
                   title="ファイル"
                 >
-                  📁
+                  <UiIcon name="folder" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'navigate' ? 'active' : ''} `}
                   onClick={() => setSidebarTab('navigate')}
                   title="ナビゲート (タグ/リンク/検索)"
                 >
-                  🔗
+                  <UiIcon name="link" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'progress' ? 'active' : ''} `}
                   onClick={() => setSidebarTab('progress')}
                   title="執筆捗・チェック"
                 >
-                  📊
+                  <UiIcon name="chart" />
                 </div>
 
                 <div
@@ -1388,14 +1436,14 @@ function App() {
                   onClick={() => setSidebarTab(sidebarTab === 'ai' ? null : 'ai')}
                   title="AIアシスタント"
                 >
-                  🤖
+                  <UiIcon name="robot" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'ai-request' ? 'active' : ''}`}
                   onClick={() => setSidebarTab('ai-request')}
                   title="AI編集依頼をコピー"
                 >
-                  🔐
+                  <UiIcon name="lock" />
                 </div>
 
                 <div
@@ -1403,49 +1451,49 @@ function App() {
                   onClick={() => setSidebarTab('prizes')}
                   title="新人賞"
                 >
-                  🏆
+                  <UiIcon name="trophy" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'clipboard' ? 'active' : ''}`}
                   onClick={() => setSidebarTab('clipboard')}
                   title="クリップボード"
                 >
-                  📋
+                  <UiIcon name="clipboard" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'export' ? 'active' : ''}`}
                   onClick={() => setSidebarTab('export')}
                   title="出力"
                 >
-                  📤
+                  <UiIcon name="upload" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'tools' ? 'active' : ''}`}
                   onClick={() => setSidebarTab('tools')}
                   title="文字整形ツール"
                 >
-                  🧰
+                  <UiIcon name="toolbox" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'audit' ? 'active' : ''}`}
                   onClick={() => setSidebarTab('audit')}
                   title="校正監査"
                 >
-                  🔍
+                  <UiIcon name="search" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'snapshots' ? 'active' : ''}`}
                   onClick={() => setSidebarTab('snapshots')}
                   title="スナップショット履歴"
                 >
-                  📸
+                  <UiIcon name="camera" />
                 </div>
                 <div
                   className={`sidebar-nav-item ${sidebarTab === 'settings' ? 'active' : ''} `}
                   onClick={() => setSidebarTab('settings')}
                   title="設定"
                 >
-                  ⚙️
+                  <UiIcon name="settings" />
                 </div>
 
 
@@ -1457,7 +1505,7 @@ function App() {
                   onClick={() => setActiveTab('materials')}
                   title="資料一覧"
                 >
-                  📚
+                  <UiIcon name="library" />
                 </div>
 
                 <div
@@ -1465,13 +1513,13 @@ function App() {
                   onClick={() => setActiveTab('storyboard')}
                   title="ストーリーボード"
                 >
-                  🧩
+                  <UiIcon name="puzzle" />
                 </div>
                 {projectHandle && (
                   <div
                     className="sidebar-nav-item"
                     onClick={async () => {
-                      if (await requestConfirm("確認", 'プロジェクトを閉じますか？')) {
+                      if (await requestConfirm("確認", 'プロジェクトを閉じますか？') && await prepareToLeaveFile()) {
                         setProjectHandle(null);
                         setFileTree([]);
                         setActiveFileHandle(null);
@@ -1482,7 +1530,7 @@ function App() {
                     title="プロジェクトを閉じる"
                     style={{ color: '#d32f2f' }}
                   >
-                    ✖️
+                    <UiIcon name="close" />
                   </div>
                 )}
               </div>
@@ -1862,11 +1910,7 @@ function App() {
                       allFiles={allMaterialFiles}
                       projectHandle={projectHandle}
                       activeFile={activeFileHandle}
-                      onChapterSelect={async (handle) => {
-                        // オートセーブを待ってから切り替え
-                        if (activeFileHandle) await handleSaveFile();
-                        handleFileSelect(handle);
-                      }}
+                      onChapterSelect={handleFileSelect}
                       onSplitDocument={() => {
                         if (activeFileHandle && text) {
                           splitChapters.openModal();
@@ -1986,7 +2030,7 @@ function App() {
                           onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#005a9e'}
                           onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#0078d4'}
                         >
-                          ☁️ OneDrive を起動
+                          <UiIcon name="cloud" /> OneDrive を起動
                         </button>
                         <p style={{ margin: '10px 0 0', fontSize: '0.7rem', color: '#888', lineHeight: '1.5' }}>
                           ファイルが開けない、同期待ちが発生している場合にクリックしてください。
@@ -2025,9 +2069,10 @@ function App() {
 
               {/* Editor: Always mounted, usually hidden */}
               <div style={{ flex: 1, display: activeTab === 'editor' ? 'flex' : 'none', flexDirection: 'column', minHeight: 0 }}>
-                <Editor
+                <ManuscriptEditor
+                  key={editorFileId}
                   ref={editorRef}
-                  fileId={activeFileHandle?.path || activeFileHandle?.name || String(activeFileHandle || 'default')}
+                  fileId={editorFileId}
                   value={editorValue}
                   onChange={handleTextChange}
                   settings={activeSubmission?.editorFormat && effectiveSettings.paperStyle === 'grid'
@@ -2055,21 +2100,7 @@ function App() {
                   onImageDrop={handleImageDrop}
 
                   onInsertRuby={() => editorRef.current?.insertRuby()}
-                  onInsertLink={() => {
-                    const textarea = editorRef.current?.textareaRef?.current;
-                    if (!textarea) return;
-                    const start = textarea.selectionStart;
-                    const end = textarea.selectionEnd;
-                    const selectedText = text.substring(start, end);
-                    const insertion = selectedText ? `[[${selectedText}]]` : '[[]]';
-                    const newText = text.substring(0, start) + insertion + text.substring(end);
-                    handleTextChange(newText);
-                    setTimeout(() => {
-                      textarea.focus();
-                      const newCursorPos = selectedText ? start + insertion.length : start + 2;
-                      textarea.setSelectionRange(newCursorPos, newCursorPos);
-                    }, 0);
-                  }}
+                  onInsertLink={() => editorRef.current?.insertLink()}
                   onSearchRequested={(query) => {
                     setProjectSearchQuery({ term: query, timestamp: Date.now() });
                     setSidebarTab('navigate');
@@ -2155,7 +2186,7 @@ function App() {
                   className="footer-btn"
                   style={{ marginRight: '8px' }}
                 >
-                  {isSidebarVisible ? '◀' : '▶'}
+                  <UiIcon name={isSidebarVisible ? 'chevron-left' : 'chevron-right'} />
                 </button>
                 <span className="footer-file-name" title={activeFileHandle ? (typeof activeFileHandle === 'string' ? activeFileHandle : activeFileHandle.name) : '無題'}>
                   {activeFileHandle ? (typeof activeFileHandle === 'string' ? activeFileHandle.split(/[/\\]/).pop() : activeFileHandle.name) : '無題'}
@@ -2167,9 +2198,17 @@ function App() {
                     title="Finder / エクスプローラーで表示"
                     style={{ marginRight: '4px', fontSize: '12px' }}
                   >
-                    📂
+                    <UiIcon name="folder-open" />
                   </button>
                 )}
+                <span className="footer-save-status" title={lastSaved ? `最終保存: ${lastSaved.toLocaleTimeString()}` : 'まだ保存されていません'}>
+                  {text !== (activeFileHandle ? lastSavedTextRef.current : standalonePersistence.savedStandaloneText.current ?? '') ? (
+                    <span style={{ color: '#e67e22' }}><UiIcon name="dot" /> 未保存</span>
+                  ) : (
+                    <><UiIcon name="check" /> 保存済み</>
+                  )}
+                </span>
+                <span className="footer-divider">|</span>
                 <span className="footer-stat">
                   {footerStats.len.toLocaleString()}字
                   {footerStats.totalManuscript > 0 && (
@@ -2178,14 +2217,6 @@ function App() {
                 </span>
                 <span className="footer-divider">|</span>
                 <span className="footer-stat">原稿用紙 {footerStats.pages}枚</span>
-                <span className="footer-divider">|</span>
-                <span className="footer-save-status" title={lastSaved ? `最終保存: ${lastSaved.toLocaleTimeString()}` : 'まだ保存されていません'}>
-                  {debouncedText !== lastSavedTextRef.current && lastSaved ? (
-                    <span style={{ color: '#e67e22' }}>● 未保存</span>
-                  ) : (
-                    <>✓ 保存済み</>
-                  )}
-                </span>
                 {nextSubmission && (
                   <>
                     <span className="footer-divider">|</span>
@@ -2195,13 +2226,13 @@ function App() {
                       title={`${nextSubmission.workTitle} → ${nextSubmission.prizeName}（${nextSubmission.deadline}）`}
                       style={{ opacity: 0.9, color: nextSubmission.daysLeft <= 14 ? '#dc2626' : nextSubmission.daysLeft <= 45 ? '#d97706' : '#8e44ad', fontWeight: 'bold', cursor: 'pointer' }}
                     >
-                      📅 締切まで{nextSubmission.daysLeft}日
+                      <UiIcon name="calendar" /> 締切まで{nextSubmission.daysLeft}日
                     </span>
                   </>
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div className="footer-controls">
                 {activeTab === 'editor' && workTextData.isNexusFile && chapterNavigation.current && (
                   <nav className="chapter-navigator" aria-label="章ナビゲーション">
                     <button
@@ -2210,7 +2241,7 @@ function App() {
                       disabled={!chapterNavigation.previous}
                       onClick={() => openEditorChapter(chapterNavigation.previous)}
                       title={chapterNavigation.previous ? `前の章：${chapterNavigation.previous.displayName || chapterNavigation.previous.file}` : '最初の章です'}
-                    >← 前の章</button>
+                    ><UiIcon name="arrow-left" /> 前の章</button>
                     <select
                       className="footer-select chapter-nav-select"
                       value=""
@@ -2241,7 +2272,7 @@ function App() {
                       disabled={!chapterNavigation.next}
                       onClick={() => openEditorChapter(chapterNavigation.next)}
                       title={chapterNavigation.next ? `次の章：${chapterNavigation.next.displayName || chapterNavigation.next.file}` : '最後の章です'}
-                    >次の章 →</button>
+                    >次の章 <UiIcon name="arrow-right" /></button>
                   </nav>
                 )}
                 <div className="tool-group">
@@ -2322,7 +2353,7 @@ function App() {
                     title="リーダーモードで表示 (Alt+R)"
                     style={{ marginLeft: '4px', background: 'rgba(142,68,173,0.15)', borderColor: '#8e44ad' }}
                   >
-                    📖 リーダー
+                    <UiIcon name="book" /> リーダー
                   </button>
 
                   {readerEditReturn && (
@@ -2335,8 +2366,8 @@ function App() {
                         : { marginLeft: '4px', background: 'rgba(39,174,96,0.15)', borderColor: '#27ae60' }}
                     >
                       {text === readerEditReturn.baselineText
-                        ? '📖 リーダーに戻る'
-                        : `🔎 ${readerEditReturn.fileName || '対象不明'} の変更を確認`}
+                        ? <><UiIcon name="book" /> リーダーに戻る</>
+                        : <><UiIcon name="search" />{` ${readerEditReturn.fileName || '対象不明'} の変更を確認`}</>}
                     </button>
                   )}
 
@@ -2346,7 +2377,7 @@ function App() {
                     title="新しいウィンドウで開く"
                     style={{ marginLeft: '4px' }}
                   >
-                    ❐
+                    <UiIcon name="window" />
                   </button>
                 </div>
               </div>
@@ -2585,7 +2616,7 @@ function App() {
           text={editorValue}
           settings={settings}
           onClose={() => { setShowReader(false); setReaderResumeOffset(null); }}
-          cursorOffset={readerResumeOffset ?? editorRef.current?.textareaRef?.current?.selectionStart ?? 0}
+          cursorOffset={readerResumeOffset ?? editorRef.current?.getCursorPosition() ?? 0}
           onJumpToEditor={(offset) => {
             setShowReader(false);
             const tryJump = (attempts = 0) => {

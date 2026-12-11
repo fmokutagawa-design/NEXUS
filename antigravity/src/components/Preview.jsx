@@ -1,3 +1,4 @@
+import UiIcon from './UiIcon';
 import React, { useCallback, useMemo, useRef, useEffect, useState } from 'react';
 import { parseRuby } from '../utils/textUtils';
 import { preprocessText, composeLines, parseAozoraStructure } from '../utils/typesetting';
@@ -720,7 +721,7 @@ const Preview = ({ text, settings, mode = 'manuscript', onOpenLink, projectHandl
                         }}
                         title={effectiveShowFullWork ? '現在の章のみ表示' : '作品全体を表示'}
                     >
-                        {effectiveShowFullWork ? `📖 全体表示中${workTitle ? ` (${workTitle})` : ''}` : '📖 作品全体'}
+                        {effectiveShowFullWork ? <><UiIcon name="book" />{` 全体表示中${workTitle ? ` (${workTitle})` : ''}`}</> : <><UiIcon name="book" /> 作品全体</>}
                     </button>
                 )}
                 {submissionMode && (
@@ -778,11 +779,13 @@ const Preview = ({ text, settings, mode = 'manuscript', onOpenLink, projectHandl
                         const allPages = document.querySelectorAll('.manuscript-page');
                         allPages.forEach((page, idx) => {
                             const isLast = idx === allPages.length - 1;
+                            const isSubmissionPage = page.classList.contains('submission-page');
+                            // Round down so Chromium does not spill an exactly sized sheet onto a second page.
                             page.style.cssText = `
-                                writing-mode:vertical-rl!important;
+                                writing-mode:${isSubmissionPage ? 'horizontal-tb' : 'vertical-rl'}!important;
                                 text-orientation:upright!important;
-                                width:${paperW}px!important;
-                                height:${paperH}px!important;
+                                width:${Math.floor(paperW)}px!important;
+                                height:${Math.floor(paperH)}px!important;
                                 padding:${margin.top * mmToPx}px ${margin.right * mmToPx}px ${margin.bottom * mmToPx}px ${margin.left * mmToPx}px!important;
                                 margin:0!important;
                                 box-shadow:none!important;
@@ -796,7 +799,7 @@ const Preview = ({ text, settings, mode = 'manuscript', onOpenLink, projectHandl
                                 min-height:unset!important;
                                 max-height:unset!important;
                                 box-sizing:border-box!important;
-                                display:flex!important;
+                                display:${isSubmissionPage ? 'block' : 'flex'}!important;
                                 flex-direction:column!important;
                                 align-items:flex-start!important;
                                 gap:${lineGap}px!important;
@@ -849,7 +852,9 @@ const Preview = ({ text, settings, mode = 'manuscript', onOpenLink, projectHandl
                             @media print {
                                 .sidebar, .editor-pane, .tab-nav-bottom, .toolbar,
                                 .editor-toolbar-overlay, .no-print, .line-number-indicator,
-                                .preview-toolbar { display: none !important; }
+                                .preview-toolbar, .app-container > .electron-title-bar,
+                                .content-wrapper > .footer, .reference-panel-wrapper,
+                                .submission-column-ruler, .submission-row-ruler { display: none !important; }
                                 body, html, #root {
                                     margin:0!important; padding:0!important;
                                     background:white!important; overflow:visible!important;
@@ -897,7 +902,7 @@ const Preview = ({ text, settings, mode = 'manuscript', onOpenLink, projectHandl
                     }}
                     title="印刷 (Cmd+P) / PDF保存"
                 >
-                    🖨️ 印刷
+                    <UiIcon name="print" /> 印刷
                 </button>
             </div>
 

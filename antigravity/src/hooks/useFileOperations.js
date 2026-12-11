@@ -4,6 +4,7 @@ import { fileSystem, isNative } from '../utils/fileSystem';
 import { parseNote } from '../utils/metadataParser';
 import { findSegmentEntry, normalizeManifestFileName, readManifest, loadSegmentTexts } from '../utils/manifest';
 import { assessSaveEligibility, shouldClearExternalConflict } from '../utils/saveSafety.mjs';
+import { sameFileTarget } from '../utils/readerEditSession.mjs';
 import { selectSegmentFile } from '../utils/segmentFileSelection.mjs';
 
 const sameFileName = (left, right) => normalizeManifestFileName(left) === normalizeManifestFileName(right);
@@ -17,6 +18,9 @@ const pathEndsWithFile = (path, fileName) => normalizeManifestFileName(path).end
  */
 export function useFileOperations({
   text,
+  textRef,
+  flushDraft,
+  prepareToLeaveFile,
   setText,
   activeFileHandle,
   setActiveFileHandle,
@@ -52,9 +56,11 @@ export function useFileOperations({
 }) {
   const handleSaveFileRef = useRef(null);
   const isSavingRef = useRef(false);
+  const openRequestRef = useRef(0);
 
-  const handleSaveFile = useCallback(async () => {
-    if (isSavingRef.current) return false;
+  const handleSaveFile = useCallback(async ({ organize = true } = {}) => {
+    if (isSavingRef.current || !flushDraft()) return false;
+    const text = textRef.current;
     if (externalConflictRef?.current) {
       showToast('⚠️ 外部更新を検知しています。再読込するまで保存しません。');
       return false;
@@ -84,7 +90,7 @@ export function useFileOperations({
         await fileSystem.writeFile(activeFileHandle, text, options);
 
         // Trigger Auto-Organize
-        const newHandle = await autoOrganizeFile(activeFileHandle, metadata);
+        const newHandle = organize ? await autoOrganizeFile(activeFileHandle, metadata) : activeFileHandle;
         if (newHandle && (newHandle !== activeFileHandle)) {
           setActiveFileHandle(newHandle);
           await refreshMaterials();
@@ -92,7 +98,7 @@ export function useFileOperations({
         setLastSaved(new Date());
         lastSavedTextRef.current = text;
         if (baselineFileHandleRef) baselineFileHandleRef.current = newHandle || activeFileHandle;
-        showToast('💾 保存しました');
+        showToast('保存しました', 'success');
         return true;
       } else {
         // Fallback to download
@@ -117,7 +123,7 @@ export function useFileOperations({
     } finally {
       isSavingRef.current = false;
     }
-  }, [text, activeFileHandle, projectHandle, autoOrganizeFile, setActiveFileHandle, refreshMaterials, setLastSaved, lastSavedTextRef, showToast, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, onSaveBlocked]);
+  }, [flushDraft, textRef, activeFileHandle, projectHandle, autoOrganizeFile, setActiveFileHandle, refreshMaterials, setLastSaved, lastSavedTextRef, showToast, settings?.enableJournaling, externalConflictRef, onExternalConflict, baselineFileHandleRef, saveReviewGateRef, onSaveBlocked]);
 
   // Keep ref in sync
   handleSaveFileRef.current = handleSaveFile;
@@ -155,14 +161,15 @@ export function useFileOperations({
   const handleLoadFile = useCallback(async (file) => {
     try {
       const content = await loadTextFile(file);
-      setText(content);
+      if (await prepareToLeaveFile()) setText(content);
     } catch (error) {
       console.error('Failed to load file:', error);
       showToast('ファイルの読み込みに失敗しました。\n' + error.message);
     }
-  }, [setText, showToast]);
+  }, [prepareToLeaveFile, setText, showToast]);
 
   const handleOpenFile = useCallback(async (fileHandle, fileName, options = {}) => {
+    const request = ++openRequestRef.current;
     try {
       let targetHandle = fileHandle;
       if (!targetHandle && fileName && allMaterialFiles) {
@@ -180,6 +187,10 @@ export function useFileOperations({
         showToast(`ファイル "${fileName}" が見つかりませんでした。`);
         return;
       }
+
+      if (!await prepareToLeaveFile() || request !== openRequestRef.current) return;
+      const sourceHandle = activeFileHandleRef?.current;
+      const sourceText = textRef.current;
 
       // デバッグログ: 開こうとしている項目の詳細
       const name = fileName || (typeof targetHandle === 'string' ? targetHandle : targetHandle.name);
@@ -209,6 +220,13 @@ export function useFileOperations({
 
       // 通常のファイル読み込み
       const content = await fileSystem.readFile(targetHandle);
+      if (request !== openRequestRef.current) return;
+      if ((sourceHandle || activeFileHandleRef?.current)
+        && !sameFileTarget(sourceHandle, activeFileHandleRef?.current)) return;
+      if (!flushDraft() || textRef.current !== sourceText) {
+        showToast('ファイルの読込中に編集されたため、切り替えを中止しました。');
+        return;
+      }
       if (externalConflictRef && shouldClearExternalConflict({
         conflictActive: externalConflictRef.current,
         currentFileHandle: activeFileHandleRef?.current,
@@ -217,6 +235,7 @@ export function useFileOperations({
         externalConflictRef.current = false;
       }
       if (activeFileHandleRef) activeFileHandleRef.current = targetHandle;
+      textRef.current = content;
       setText(content);
       if (setDebouncedText) setDebouncedText(content);
       lastSavedTextRef.current = content;
@@ -272,7 +291,7 @@ export function useFileOperations({
         showToast(`ファイルを開けませんでした: ${error.message || error}`);
       }
     }
-  }, [allMaterialFiles, projectHandle, showToast, setText, setDebouncedText, lastSavedTextRef, latestMetadataRef, setActiveFileHandle, setActiveTab, setUsageStats, editorRef, requestConfirm, handleLaunchOneDrive, setProjectHandle, saveProjectHandle, setIsProjectMode, activeFileHandleRef, externalConflictRef, baselineFileHandleRef, saveReviewGateRef, onFileBaselineEstablished]);
+  }, [prepareToLeaveFile, flushDraft, textRef, allMaterialFiles, projectHandle, showToast, setText, setDebouncedText, lastSavedTextRef, latestMetadataRef, setActiveFileHandle, setActiveTab, setUsageStats, editorRef, requestConfirm, handleLaunchOneDrive, setProjectHandle, saveProjectHandle, setIsProjectMode, activeFileHandleRef, externalConflictRef, baselineFileHandleRef, saveReviewGateRef, onFileBaselineEstablished]);
 
   const handleOpenSegmentFile = useCallback(async (fileName, localOffset, nexusPath = '') => {
     const normalizedNexusPath = String(nexusPath || '').replace(/\\/g, '/').replace(/\/$/, '');

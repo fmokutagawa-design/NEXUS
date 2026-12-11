@@ -299,7 +299,7 @@ body {
   background-origin: content-box;
   background-clip: content-box;
   /* グリッドの原点を本文のcontent boxに固定する */
-  background-position: 0 calc(0px - var(--ls-half, 0px));
+  background-position: right top;
 }
 
 /* 応募原稿編集: 30列ごとの太線がページ境界。通常の正方形グリッドは維持する。 */
@@ -398,19 +398,6 @@ body.dark-mode .editor-container.horizontal::-webkit-scrollbar-thumb:hover {
   text-align: start;
 }
 
-/* 横書きの下敷き位置 */
-.editor-container.horizontal .editor-underlay {
-  /* 中央寄せされたエディタの位置に合わせる必要があるため、JSで制御するか、
-     あるいは editor-container の padding で中央寄せする構成にするのが安全 */
-  left: 50%;
-  transform: translateX(-50%);
-  width: var(--grid-w);
-  margin-left: 0;
-  /* リセット */
-  padding-left: 10px;
-  /* 内部オフセット */
-}
-
 /* 横書き：原稿用紙グリッド */
 .editor-container.horizontal.paper-manuscript .native-grid-editor {
   background-image:
@@ -421,7 +408,7 @@ body.dark-mode .editor-container.horizontal::-webkit-scrollbar-thumb:hover {
   background-origin: content-box;
   background-clip: content-box;
   /* グリッドの原点を本文のcontent boxに固定する */
-  background-position: calc(0px - var(--ls-half, 0px)) 0;
+  background-position: left top;
 }
 
 /* 横書き：大学ノート */
@@ -863,7 +850,7 @@ body.dark-mode .footer {
 .status-left {
   display: flex;
   align-items: center;
-  min-width: 0;
+  min-width: min(160px, 24vw);
   overflow: hidden;
   white-space: nowrap;
 }
@@ -883,6 +870,13 @@ body.dark-mode .footer {
 .footer-deadline {
   flex-shrink: 0;
   opacity: 0.65;
+}
+
+.footer-stat {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .footer-divider {
@@ -907,9 +901,17 @@ body.dark-mode .footer {
   max-width: 116px;
 }
 
+.footer-controls {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+
 .chapter-navigator {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 2px;
   min-width: 0;
   padding: 0 4px;
@@ -930,8 +932,8 @@ body.dark-mode .footer {
 }
 
 .chapter-nav-select {
-  width: clamp(110px, 15vw, 240px);
-  max-width: 240px;
+  width: clamp(100px, 12vw, 180px);
+  max-width: 180px;
   margin: 0;
   border-color: transparent;
   font-weight: 600;
@@ -940,9 +942,17 @@ body.dark-mode .footer {
 .tool-group {
   display: flex;
   align-items: center;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tool-group > * {
+  flex-shrink: 0;
 }
 
 .footer-btn {
+  white-space: nowrap;
   background: none;
   border: none;
   cursor: pointer;

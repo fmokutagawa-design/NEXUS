@@ -6,7 +6,6 @@ export function usePersistentData({
   isElectron,
   isNative,
   isTauri,
-  setText,
   setSettings,
   setIsDarkMode,
   setProjectHandle,
@@ -26,14 +25,6 @@ export function usePersistentData({
   const restoredActiveFileRef = useRef(null);
 
   useEffect(() => {
-    // ウィンドウモードでファイル指定がある場合、保存テキストの復元をスキップ
-    // （対象ファイルはプロジェクト読み込み後に pendingFileSelect で開く）
-    const urlParams = new URLSearchParams(window.location.search);
-    const isWindowWithFile = urlParams.get('mode') === 'window' && urlParams.get('file');
-
-    const savedText = localStorage.getItem('novel-editor-text');
-    if (savedText && !isWindowWithFile) setText(savedText);
-
     const settingsKey = isWindowMode ? 'novel-editor-settings-window' : 'novel-editor-settings';
     let savedSettings = localStorage.getItem(settingsKey);
 

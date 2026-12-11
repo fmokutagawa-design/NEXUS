@@ -35,6 +35,11 @@ function computeCharPositions(charArray, maxPerLine) {
   for (let i = 0; i < charArray.length; i++) {
     const char = charArray[i];
 
+    // CRLF の CR は原稿のオフセットには存在するが、表示上のマスを占めない。
+    if (char === '\r') {
+      positions[i] = null;
+      continue;
+    }
     if (char === '\n') {
       positions[i] = null;
       line++;
@@ -167,6 +172,8 @@ self.onmessage = (e) => {
       type: 'para_positions',
       id,
       paraId,
+      text,
+      maxPerLine,
       positions,
       totalLines,
       charArray,

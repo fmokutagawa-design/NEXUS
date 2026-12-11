@@ -103,4 +103,39 @@ const change = {
   }, 'ロールバックは自分が書いた置換後本文を期待値として実行する');
 }
 
-console.log('replacementTransaction: 5 passed');
+{
+  let diskText = change.before;
+  let reads = 0;
+  await assert.rejects(executeReplacementTransaction({
+    changes: [change],
+    readFile: async () => {
+      if (++reads === 2) throw new Error('保存後内容の読み込みに失敗');
+      return diskText;
+    },
+    writeFile: async (path, content, options) => {
+      assert.equal(path, change.path);
+      assert.equal(diskText, options.expectedContent);
+      diskText = content;
+      return { ok: true };
+    },
+  }), /保存後内容の読み込みに失敗/);
+  assert.equal(diskText, change.before, '読み戻しが失敗しても書込済みの本文を復元する');
+}
+
+
+{
+  let diskText = change.before;
+  await assert.rejects(executeReplacementTransaction({
+    changes: [change],
+    readFile: async () => diskText,
+    writeFile: async (_path, content, options) => {
+      assert.equal(diskText, options.expectedContent);
+      diskText = content;
+      if (content === change.after) throw new Error('WRITE_COMMIT_UNCERTAIN: directory sync failed');
+      return { ok: true };
+    },
+  }), /directory sync failed/);
+  assert.equal(diskText, change.before, '確定後の同期に失敗しても復元する');
+}
+
+console.log('replacementTransaction: 7 passed');

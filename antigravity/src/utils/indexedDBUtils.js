@@ -84,3 +84,32 @@ export const clearProjectHandle = async () => {
         throw error;
     }
 };
+
+const STANDALONE_DRAFT_KEY = 'standaloneDraft';
+
+export async function saveStandaloneDraft(text) {
+    const db = await openDB();
+    try {
+        await new Promise((resolve, reject) => {
+            const transaction = db.transaction(STORE_NAME, 'readwrite');
+            transaction.oncomplete = () => resolve();
+            transaction.onabort = () => reject(transaction.error || new Error('Draft save aborted'));
+            transaction.objectStore(STORE_NAME).put(text, STANDALONE_DRAFT_KEY);
+        });
+    } finally {
+        db.close();
+    }
+}
+
+export async function loadStandaloneDraft() {
+    const db = await openDB();
+    try {
+        return await new Promise((resolve, reject) => {
+            const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(STANDALONE_DRAFT_KEY);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    } finally {
+        db.close();
+    }
+}

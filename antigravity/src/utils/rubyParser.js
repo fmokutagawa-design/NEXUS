@@ -1,7 +1,9 @@
+export const createRubyPattern = () => /｜([^｜《]+)《([^》]+)》|([一-龠々〆ヵヶ]+)《([^》]+)》/g;
+
 /** Parse Aozora Bunko ruby without modifying the source text. */
 export function parseRubyTokens(text = '') {
   const tokens = [];
-  const rubyPattern = /｜([^｜《]+)《([^》]+)》|([一-龠々〆ヵヶ]+)《([^》]+)》/g;
+  const rubyPattern = createRubyPattern();
   let cursor = 0;
   let match;
   while ((match = rubyPattern.exec(text)) !== null) {

@@ -57,11 +57,11 @@ export function useUndoHistory(onChange) {
      * @param {string} newValue - 変更後の値
      * @param {number} [cursorPos] - 変更前のカーソル位置
      */
-    const pushHistory = useCallback((oldValue, newValue, cursorPos) => {
+    const pushHistory = useCallback((oldValue, newValue, cursorPos, { separate = false } = {}) => {
         const now = Date.now();
         const elapsed = now - lastPushTime.current;
 
-        if (elapsed > DEBOUNCE_MS || undoStack.current.length === 0) {
+        if (separate || elapsed > DEBOUNCE_MS || undoStack.current.length === 0) {
             // 新しい操作: oldValue をスタックに積む
             undoStack.current.push({
                 value: oldValue,
@@ -76,7 +76,7 @@ export function useUndoHistory(onChange) {
         // redo スタックをクリア（新しい入力が入ったら redo は無効）
         redoStack.current = [];
         currentValue.current = newValue;
-        lastPushTime.current = now;
+        lastPushTime.current = separate ? 0 : now;
     }, []);
 
     /**

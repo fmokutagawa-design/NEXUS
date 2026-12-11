@@ -73,6 +73,9 @@ assert.match(matsumotoDocumentXml, /<w:cols w:space="425"\/>/);
 assert.match(matsumotoDocumentXml, /w:docGrid w:type="linesAndChars" w:linePitch="447"/);
 assert.match(matsumotoDocumentXml, /<w:rubyBase>[\s\S]*尤雲衢/);
 assert.match(matsumotoDocumentXml, /<w:rt>[\s\S]*ゆううんく/);
+const nativeRuby = matsumotoDocumentXml.match(/<w:r><w:ruby>(.*?)<\/w:ruby><\/w:r>/s);
+assert.ok(nativeRuby, 'Word ruby belongs inside a run');
+assert.match(nativeRuby[1], /<w:lid w:val="ja-JP"\/><\/w:rubyPr><w:rt>.*?ゆううんく.*?<\/w:rt><w:rubyBase>.*?尤雲衢.*?<\/w:rubyBase>/s);
 assert.match(matsumotoStylesXml, /w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝"/);
 assert.match(matsumotoStylesXml, /w:sz w:val="21"/);
 

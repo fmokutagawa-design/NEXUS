@@ -1,40 +1,92 @@
-import { useEffect, useRef } from 'react';
-import { loadProjectHandle, saveProjectHandle, clearProjectHandle } from '../utils/indexedDBUtils';
-import { perfNow, perfMeasure } from '../utils/perfProbe';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { loadProjectHandle, saveProjectHandle, clearProjectHandle, loadStandaloneDraft, saveStandaloneDraft } from '../utils/indexedDBUtils';
 
 export function useStatePersistence({
+  text,
+  textRef,
+  flushDraft,
+  setText,
   debouncedText,
+  setDebouncedText,
   activeFileHandle,
+  activeFileHandleRef,
   isProjectMode,
   isWindowMode,
   settings,
   projectHandle,
   setProjectHandle,
   setLastSaved,
+  showToast,
 }) {
   const hasMountedSettingsPersistence = useRef(false);
   const projectRestorePromiseRef = useRef(null);
 
-  // debouncedText → localStorage
-  useEffect(() => {
-    // Bug 4 修正: ファイル（Native/Project）が開いている場合は localStorage への保存を完全に抑止する
-    if (activeFileHandle) return; 
-    if (isProjectMode) return; 
-    if (!debouncedText && debouncedText !== '') return;
+  const savedStandaloneText = useRef(null);
+  const writeQueue = useRef(Promise.resolve());
+  const lastQueuedText = useRef(null);
+  const hadProject = useRef(false);
+  const [draftReady, setDraftReady] = useState(false);
 
-    const t0 = perfNow();
-    const isLarge = debouncedText.length > 100000;
-    if (!isLarge) {
-      localStorage.setItem('novel-editor-text', debouncedText);
-    }
-    perfMeasure('App.localStorageSave', t0, {
-      textLength: debouncedText.length,
-      skipped: isLarge,
-      isProjectMode,
-      hasActiveFileHandle: !!activeFileHandle,
+  useEffect(() => {
+    if (isWindowMode && new URLSearchParams(window.location.search).has('file')) return;
+    let disposed = false;
+    const restore = async () => {
+      const previousText = textRef.current;
+      let previousDraft;
+      try {
+        previousDraft = await loadStandaloneDraft();
+      } catch (error) {
+        console.warn('Failed to restore standalone draft from IndexedDB:', error);
+      }
+      if (disposed) return;
+      const saved = previousDraft ?? localStorage.getItem('novel-editor-text') ?? '';
+      savedStandaloneText.current = saved;
+      if (!activeFileHandleRef.current && saved && flushDraft() && textRef.current === previousText && previousText === '') {
+        textRef.current = saved;
+        setText(saved);
+        setDebouncedText(saved);
+        setLastSaved(new Date());
+      }
+      setDraftReady(true);
+    };
+    void restore();
+    return () => { disposed = true; };
+  }, [isWindowMode, activeFileHandleRef, setText, setDebouncedText, setLastSaved, textRef, flushDraft]);
+
+  const commitStandaloneDraft = useCallback((nextText) => {
+    if (isWindowMode) return Promise.resolve(false);
+    if (hadProject.current && nextText === '') return Promise.resolve(true);
+    if (lastQueuedText.current === nextText) return writeQueue.current;
+    if (nextText === savedStandaloneText.current && lastQueuedText.current === null) return Promise.resolve(true);
+    lastQueuedText.current = nextText;
+    const write = writeQueue.current.then(async () => {
+      try {
+        await saveStandaloneDraft(nextText);
+        savedStandaloneText.current = nextText;
+        if (!activeFileHandleRef.current) setLastSaved(new Date());
+        return true;
+      } catch (error) {
+        console.error('Failed to save standalone draft:', error);
+        showToast('下書きを保存できませんでした。', 'error');
+        return false;
+      } finally {
+        if (writeQueue.current === write) lastQueuedText.current = null;
+      }
     });
-    setLastSaved(new Date());
-  }, [debouncedText, isProjectMode, activeFileHandle, setLastSaved]);
+    writeQueue.current = write;
+    return write;
+  }, [isWindowMode, activeFileHandleRef, setLastSaved, showToast]);
+
+  useEffect(() => {
+    if (isProjectMode || activeFileHandle) {
+      hadProject.current = true;
+      return;
+    }
+    if (!draftReady || isWindowMode || text !== debouncedText) return;
+    if (hadProject.current && text === '') return;
+    hadProject.current = false;
+    void commitStandaloneDraft(text);
+  }, [draftReady, isWindowMode, activeFileHandle, isProjectMode, text, debouncedText, commitStandaloneDraft]);
 
   // settings → localStorage
   useEffect(() => {
@@ -123,4 +175,5 @@ export function useStatePersistence({
       });
     }
   }, [projectHandle]);
+  return { commitStandaloneDraft, savedStandaloneText };
 }

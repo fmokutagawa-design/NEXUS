@@ -71,14 +71,15 @@ function textToDocxParagraphs(text, fontName, fontSizePt) {
           continue;
         }
         parts.push(
-          `<w:ruby>` +
+          `<w:r><w:ruby>` +
           `<w:rubyPr><w:rubyAlign w:val="distributeSpace"/>` +
-          `<w:hps w:val="${rubyHalfPoints}"/><w:hpsRaise w:val="${baseHalfPoints}"/><w:hpsBaseText w:val="${baseHalfPoints}"/></w:rubyPr>` +
-          `<w:rubyBase><w:r><w:rPr><w:rFonts w:eastAsia="${fontName}"/></w:rPr>` +
-          `<w:t>${escapeXml(token.base)}</w:t></w:r></w:rubyBase>` +
+          `<w:hps w:val="${rubyHalfPoints}"/><w:hpsRaise w:val="${baseHalfPoints}"/><w:hpsBaseText w:val="${baseHalfPoints}"/>` +
+          `<w:lid w:val="ja-JP"/></w:rubyPr>` +
           `<w:rt><w:r><w:rPr><w:rFonts w:eastAsia="${fontName}"/><w:sz w:val="${rubyHalfPoints}"/></w:rPr>` +
-          `<w:t>${escapeXml(token.ruby)}</w:t></w:r></w:rt>` +
-          `</w:ruby>`
+          `<w:t xml:space="preserve">${escapeXml(token.ruby)}</w:t></w:r></w:rt>` +
+          `<w:rubyBase><w:r><w:rPr><w:rFonts w:eastAsia="${fontName}"/></w:rPr>` +
+          `<w:t xml:space="preserve">${escapeXml(token.base)}</w:t></w:r></w:rubyBase>` +
+          `</w:ruby></w:r>`
         );
       }
       if (parts.length === 0) {

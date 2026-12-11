@@ -1,4 +1,4 @@
-import { parseRubyToTokens } from './textUtils';
+import { createRubyPattern } from './rubyParser.js';
 
 // --- Font Name Map ---
 // Short names → full CSS font-family values
@@ -86,22 +86,18 @@ const HANGING_CHARS = new Set([
 export const preprocessText = (text) => {
     if (!text) return '';
 
-    const lines = text.split('\n');
-    const processedLines = lines.map(line => {
-        let l = line;
-
-        // Note: We do NOT strip indentation here to protect user's manual layout.
-
-        // Smart Space rule: Add space after ! ? unless followed by specific chars
-        // Regex: lookbehind is not fully supported in all environments, so we use replace with capturing group.
-        // Target: (! or ?) followed by NOT (Space, Newline, Closing Bracket, Punctuation)
-        // Actually, simple regex: /([！？])(?![ \u3000\s」』）\]｝〉》】〕、。])/g
-        l = l.replace(/([！？])(?![ \u3000\s」』）\]｝〉》】〕、。])/g, '$1\u3000');
-
-        return l;
-    });
-
-    return processedLines.join('\n');
+    const rubyPattern = createRubyPattern();
+    const addPunctuationSpace = line => line.replace(/([！？])(?![ \u3000\s」』）\]｝〉》】〕、。])/g, '$1\u3000');
+    return text.split('\n').map(line => {
+        if (!line.includes('《')) return addPunctuationSpace(line);
+        let start = 0;
+        let processed = '';
+        for (const ruby of line.matchAll(rubyPattern)) {
+            processed += addPunctuationSpace(line.slice(start, ruby.index)) + ruby[0];
+            start = ruby.index + ruby[0].length;
+        }
+        return processed + addPunctuationSpace(line.slice(start));
+    }).join('\n');
 };
 
 /**
@@ -155,27 +151,16 @@ export const tokenizeLine = (lineText) => {
 const tokenizeSegment = (lineText) => {
     const tokens = [];
 
-    // Strategy: RegEx to capture all "Blocks" first, then split the rest into chars.
-    // Blocks:
-    // 1. Links: [[...]]
-    // 2. Ruby: (Handled via parseRubyToTokens, but we might treat the whole group as a block?)
-    //    Actually, parseRubyToTokens returns a structure. We need to respect that.
-    //    But for "Block Protection", we want [[Link]] to be ONE token for kinsoku purposes?
-    //    User Spec: "[[...]] should not be split".
-    // 3. TCY: Single digits? No, usually 2-3 digits. But simple logic: \d{2,3} ? 
-    //    Let's stick to explicit TCY syntax or simple heuristics. Users often use plain numbers.
-    //    Let's handle TCY as matches of 2-4 digits.
-    // 4. Continuous Punctuation: ……, ――, ！！, ！？ etc.
-
-    // Regex construction
-    // Regex construction
+    // Find the earliest complete block so ruby stays intact around punctuation and TCY.
     const LINK_PATTERN = /\[\[.*?\]\]|［［.*?］］/g;
     const TCY_PATTERN = /\d{1,4}/g; // 1-4 digits -> TCY block (Spec 5.1)
     const DASH_ELLIPSIS_PATTERN = /(—{2,}|…{2,}|―{2,}|ー{2,})/g;
     const REPEATED_PUNCT_PATTERN = /([！？!?]){2,}/g;
+    const RUBY_PATTERN = createRubyPattern();
 
     let cursor = 0;
     const text = lineText;
+    const lastRubyBracket = text.lastIndexOf('《');
     let isInsideQuote = false;
 
     while (cursor < text.length) {
@@ -195,10 +180,11 @@ const tokenizeSegment = (lineText) => {
             }
         };
 
-        checkMatch(/\[\[.*?\]\]|［［.*?］］/, 'link');
-        checkMatch(/\d{1,4}/, 'tcy'); // Updated for 1-4 digits
-        checkMatch(/(—{2,}|…{2,}|―{2,}|ー{2,})/, 'dash');
-        checkMatch(/([！？!?]){2,}/, 'punct');
+        checkMatch(LINK_PATTERN, 'link');
+        if (cursor < lastRubyBracket) checkMatch(RUBY_PATTERN, 'ruby');
+        checkMatch(TCY_PATTERN, 'tcy');
+        checkMatch(DASH_ELLIPSIS_PATTERN, 'dash');
+        checkMatch(REPEATED_PUNCT_PATTERN, 'punct');
 
         if (bestMatch && bestMatch.index === 0) {
             const content = bestMatch[0];
@@ -212,6 +198,11 @@ const tokenizeSegment = (lineText) => {
                     tokens.push({ type: 'char', char: c, length: 1, linkTarget: targetRaw, isBold: isInsideQuote });
                 });
             }
+            else if (matchType === 'ruby') {
+                const base = bestMatch[1] ?? bestMatch[3];
+                const ruby = bestMatch[2] ?? bestMatch[4];
+                tokens.push({ type: 'ruby', base, ruby, length: Math.max(base.length, 1), isBold: isInsideQuote });
+            }
             else if (matchType === 'tcy') {
                 tokens.push({ type: 'tcy', content: content, length: 1, isBold: isInsideQuote });
             }
@@ -220,36 +211,14 @@ const tokenizeSegment = (lineText) => {
             }
 
             cursor += bestMatch[0].length;
-        } else if (bestMatch) {
-            // Match exists but later. Process text until match.
-            const textChunk = sub.slice(0, bestMatch.index);
-            const rubyParsed = parseRubyToTokens(textChunk);
-            rubyParsed.forEach(rt => {
-                if (typeof rt === 'string') {
-                    Array.from(rt).forEach(c => {
-                        if (c === '『') isInsideQuote = true;
-                        tokens.push({ type: 'char', char: c, length: 1, isBold: isInsideQuote });
-                        if (c === '』') isInsideQuote = false;
-                    });
-                } else {
-                    tokens.push({ type: 'ruby', base: rt.base, ruby: rt.ruby, length: Math.max(rt.base.length, 1), isBold: isInsideQuote });
-                }
-            });
-            cursor += bestMatch.index;
         } else {
-            const rubyParsed = parseRubyToTokens(sub);
-            rubyParsed.forEach(rt => {
-                if (typeof rt === 'string') {
-                    Array.from(rt).forEach(c => {
-                        if (c === '『') isInsideQuote = true;
-                        tokens.push({ type: 'char', char: c, length: 1, isBold: isInsideQuote });
-                        if (c === '』') isInsideQuote = false;
-                    });
-                } else {
-                    tokens.push({ type: 'ruby', base: rt.base, ruby: rt.ruby, length: Math.max(rt.base.length, 1), isBold: isInsideQuote });
-                }
-            });
-            cursor += sub.length;
+            const plain = bestMatch ? sub.slice(0, bestMatch.index) : sub;
+            for (const char of plain) {
+                if (char === '『') isInsideQuote = true;
+                tokens.push({ type: 'char', char, length: 1, isBold: isInsideQuote });
+                if (char === '』') isInsideQuote = false;
+            }
+            cursor += plain.length;
         }
     }
 
