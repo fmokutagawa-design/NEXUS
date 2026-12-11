@@ -71,7 +71,7 @@ const ManuscriptEditor = forwardRef(function ManuscriptEditor({
     onChange(text);
   }
 
-  // The App returns its debounced editor projection after our change.
+  // The App returns the published editor body after our change.
   // Older echoes cannot replace a newer draft in the currently visible page.
   useLayoutEffect(() => {
     const acknowledged = publications.current.indexOf(value);

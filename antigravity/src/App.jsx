@@ -109,6 +109,7 @@ function App() {
   const [debouncedText, setDebouncedText] = useState('');
   const textRef = useRef(''); // ★ 最新テキストへの即時アクセス用
   const debouncedTextRef = useRef(''); // ★ 最新のデバウンス済みテキスト
+  const editorPublicationRef = useRef(null);
   const latestMetadataRef = useRef({ tags: [] }); // ★ 最新のメタデータ
   const activeFileHandleRef = useRef(null); // ★ 最新のハンドル (Bug B, F 対策)
 
@@ -426,16 +427,21 @@ function App() {
     });
   }, [persistSubmissions, showToast]);
 
-  // Memoize editor value to avoid re-parsing on every render and stabilize reference for React.memo
-  // ★ parseNote は debouncedText ベース → 毎キー入力での14万字パースを回避
-  //    Editor 側は localText で即時描画するため、ここが debounce でも体感遅延はない
+  // Panels that read saved metadata can use the debounced file text.
   const parsedNote = useMemo(() => {
     try { return parseNote(debouncedText); } catch { return { body: debouncedText, metadata: {} }; }
   }, [debouncedText]);
 
   const editorValue = useMemo(() => {
-    return showMetadata ? debouncedText : parsedNote.body;
-  }, [parsedNote, showMetadata, debouncedText]);
+    if (showMetadata) return text;
+    const publication = editorPublicationRef.current;
+    // The footer separator can introduce newlines. Acknowledge the exact body
+    // sent by this editor, using its current file text before the panel debounce.
+    if (publication && publication.file === activeFileHandle && publication.content === text) {
+      return publication.body;
+    }
+    try { return parseNote(text).body; } catch { return text; }
+  }, [activeFileHandle, showMetadata, text]);
 
   // Custom UI Management
   const [notesText, setNotesText] = useState('');
@@ -995,6 +1001,7 @@ function App() {
       }
     },
     onFileBaselineEstablished: () => {
+      editorPublicationRef.current = null;
       restoreReviewRef.current = null;
       setRestoreReview(null);
     },
@@ -1162,11 +1169,14 @@ function App() {
   });
 
 
-  const handleTextChange = useCallback((newContent) => {
+  const handleTextChange = useCallback((newContent, rememberEditorBody = true) => {
     const content = showMetadata ? newContent : serializeNote(newContent, latestMetadataRef.current);
+    editorPublicationRef.current = !showMetadata && rememberEditorBody
+      ? { file: activeFileHandle, content, body: newContent }
+      : null;
     textRef.current = content;
     setText(content);
-  }, [showMetadata]);
+  }, [activeFileHandle, showMetadata]);
 
   const handleConfirmKnowledge = useCallback(async (metadata) => {
     if (!activeFileHandle) return;
@@ -1318,7 +1328,7 @@ function App() {
     const after = text.substring(index + term.length);
     const newText = `${before} [[${term}]]${after} `;
 
-    handleTextChange(newText);
+    handleTextChange(newText, false);
   };
 
 
